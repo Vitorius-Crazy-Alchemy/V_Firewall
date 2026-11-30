@@ -4,8 +4,8 @@
 
 from ui.app import VitoriusFirewallApp
 
-__version__ = '3.4'
-__codename__ = 'GEOS'
+__version__ = '4.0'
+__codename__ = 'Gibson'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __all__ = ['VitoriusFirewallApp', '__version__', '__codename__', '__author__', '__license__']

@@ -16,6 +16,7 @@ import subprocess
 import threading
 import logging
 from backend.scanner import ServiceAppScanner
+from backend.version import VERSION, CODENAME
 
 logger = logging.getLogger('vitorius.ui')
 
@@ -175,17 +176,34 @@ class VitoriusFirewallApp(Adw.Application):
             enabled=self.profiles.get_setting("lineage_guard_enabled", True),
             freeze_enabled=self.profiles.get_setting("lineage_freeze_enabled", True),
         )
+        self.ephemeral_leases.on_reap = self.lineage_enforcer.clear_seen_for_target
         self.monitor.add_callback(self._inspect_monitor_lineage)
 
-        # Initialize IDS Kernel Log Monitor
+        # Initialize Photonic MTP Engine
+        from backend.photonic import PhotonicMtpEngine
+        self.photonic = PhotonicMtpEngine(
+            firewall_core=self.core,
+            fw_logger=self.fw_logger,
+            monitor=self.monitor,
+            lease_manager=self.ephemeral_leases,
+            quarantine_engine=self.honeypot.quarantine,
+            profile_mgr=self.profiles,
+            notify_callback=_notify_honeypot,
+        )
+        self.monitor.add_callback(self._sample_photonic_coherence)
+
+        # Initialize IDS Kernel Log Monitor & cross-engine forensic ledger
         from backend.ids import IdsLogMonitor
         self.ids_monitor = IdsLogMonitor(
             fw_logger=self.fw_logger,
             notify_callback=_toast_cb,
         )
+        self.honeypot.quarantine.ids_ledger = self.ids_monitor.ledger
+        self.photonic.ids_ledger = self.ids_monitor.ledger
+        self.lineage_enforcer.ids_ledger = self.ids_monitor.ledger
         active_prof_name = self.profiles.get_active_profile()
-        if active_prof_name:
-            self.sync_ids_for_profile(self.profiles.get_profile(active_prof_name))
+        active_prof = self.profiles.get_profile(active_prof_name) if active_prof_name else None
+        self.sync_ids_for_profile(active_prof)
 
         # Register CLI options so GApplication accepts them without erroring
         self.add_main_option(
@@ -222,6 +240,10 @@ class VitoriusFirewallApp(Adw.Application):
             conns = self.monitor.get_cached_connections()
             self.lineage_enforcer.inspect_connections(conns)
 
+    def _sample_photonic_coherence(self):
+        if getattr(self, 'photonic', None) and self.photonic.coherence_enabled:
+            self.photonic.sample_coherence()
+
     def _on_lineage_alert(self, alert):
         if self.win:
             GLib.idle_add(lambda: self.win.show_lineage_alert(alert) or False)
@@ -230,7 +252,8 @@ class VitoriusFirewallApp(Adw.Application):
         ids_mgr = getattr(self, 'ids_monitor', None)
         if not ids_mgr:
             return
-        if profile_data and profile_data.get('ids_enabled'):
+        always_on = bool(self.profiles.get_setting('ids_always_monitor', True))
+        if always_on or (profile_data and profile_data.get('ids_enabled')):
             ids_mgr.start()
         else:
             ids_mgr.stop()
@@ -285,6 +308,11 @@ class VitoriusFirewallApp(Adw.Application):
         if getattr(self, 'honeypot', None):
             try:
                 self.honeypot.stop()
+            except Exception:
+                pass
+        if getattr(self, 'photonic', None):
+            try:
+                self.photonic.shutdown()
             except Exception:
                 pass
         if getattr(self, 'tray', None) and hasattr(self.tray, 'destroy'):
@@ -481,6 +509,8 @@ class MainWindow(Adw.ApplicationWindow):
             ('apps', 'application-x-executable-symbolic', 'Services & Apps', 'Scan & manage permissions'),
             ('lineage', 'system-run-symbolic', 'LineageGuard', 'Process Ancestry & Leases'),
             ('honeypot', 'security-low-symbolic', 'Honeypot & Decoys', 'Traps & Canary Files'),
+            ('photonic', 'network-wired-symbolic', 'Photonic MTP', 'Optical Coupons & Phase-Lock'),
+            ('ids_city', 'security-high-symbolic', 'IDS 3D City', '3D Matrix & Full Probe Log'),
             ('profiles', 'emblem-system-symbolic', 'Security Profiles', 'Home, Corporate, etc.'),
             ('logs', 'document-open-recent-symbolic', 'Event Log', 'Firewall events'),
             ('settings', 'preferences-system-symbolic', 'Settings', 'Configuration'),
@@ -563,7 +593,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         # About button
         about_btn = Gtk.Button(icon_name='help-about-symbolic')
-        about_btn.set_tooltip_text('About V Firewall v3.4 (GEOS)')
+        about_btn.set_tooltip_text(f'About V Firewall v{VERSION} ({CODENAME})')
         about_btn.connect('clicked', lambda b: self._show_about_dialog())
         content_header.pack_end(about_btn)
 
@@ -589,7 +619,8 @@ class MainWindow(Adw.ApplicationWindow):
         # Build all pages (lazy import to avoid circular)
         from ui.pages import (
             DashboardPage, RulesPage, MonitorPage, AppsPage,
-            LineagePage, HoneypotPage, ProfilesPage, LogsPage, SettingsPage,
+            LineagePage, HoneypotPage, PhotonicPage, IdsCyberCityPage,
+            ProfilesPage, LogsPage, SettingsPage,
         )
 
         page_classes = {
@@ -599,6 +630,8 @@ class MainWindow(Adw.ApplicationWindow):
             'apps': (AppsPage, 'Services & Applications', 'Scan & manage permissions'),
             'lineage': (LineagePage, 'LineageGuard', 'Process Ancestry & Leases'),
             'honeypot': (HoneypotPage, 'Honeypot & Deception', 'Active Traps & Staged Canary Vault'),
+            'photonic': (PhotonicPage, 'Photonic MTP Engine', 'Micro-Transfer Coupons, Coherence & Phase-Lock'),
+            'ids_city': (IdsCyberCityPage, 'IDS 3D Cyber-City', 'Multidimensional Matrix & Full Forensic Probe Log'),
             'profiles': (ProfilesPage, 'Security Profiles', 'Home, Corporate, etc.'),
             'logs': (LogsPage, 'Event Log', 'Firewall events'),
             'settings': (SettingsPage, 'Settings', 'Configuration'),
@@ -649,6 +682,8 @@ class MainWindow(Adw.ApplicationWindow):
             'apps': ('Services & Applications', 'Scan & manage permissions'),
             'lineage': ('LineageGuard', 'Process Ancestry & Leases'),
             'honeypot': ('Honeypot & Deception', 'Active Traps & Staged Canary Vault'),
+            'photonic': ('Photonic MTP Engine', 'Micro-Transfer Coupons, Coherence & Phase-Lock'),
+            'ids_city': ('IDS 3D Cyber-City', 'Multidimensional Matrix & Full Forensic Probe Log'),
             'profiles': ('Security Profiles', 'Home, Corporate, etc.'),
             'logs': ('Event Log', 'Firewall events'),
             'settings': ('Settings', 'Configuration & Diagnostics'),
@@ -821,6 +856,11 @@ class MainWindow(Adw.ApplicationWindow):
                     logger.error(f"Error checking expired leases: {e}")
             threading.Thread(target=_reap_leases, daemon=True, name="lease-reaper").start()
 
+        # Reap expired honeypot bans off the main thread
+        hp = getattr(self.app, 'honeypot', None)
+        if hp and getattr(hp.quarantine, 'ban_timestamps', None):
+            threading.Thread(target=hp.quarantine.reap_expired_bans, daemon=True, name="quarantine-reaper").start()
+
         # When window is hidden (minimized to tray), pause UI widget updates to save CPU and I/O
         if not self.is_visible():
             return True
@@ -836,7 +876,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         page_name = self._stack.get_visible_child_name()
         page = self._pages.get(page_name)
-        if page and hasattr(page, 'refresh') and page_name in ('dashboard', 'monitor', 'honeypot', 'lineage'):
+        if page and hasattr(page, 'refresh') and page_name in ('dashboard', 'monitor', 'honeypot', 'lineage', 'photonic', 'ids_city'):
             page.refresh()
         return True  # Keep timer running
 
@@ -915,8 +955,11 @@ class MainWindow(Adw.ApplicationWindow):
             application_icon="v-firewall",
             developer_name="Created by Vitorius",
             developers=["Vitorius"],
-            version="3.4 (GEOS)",
-            comments="V Firewall 3.4 'GEOS' — Next-Generation Linux Firewall with Process Lineage Provenance, Geo-Blocking, IDS, Micro-Freezing & Deception Honeypot\n\nCreated by Vitorius",
+            version=f"{VERSION} ({CODENAME})",
+            comments=(
+                f"V Firewall {VERSION} '{CODENAME}' — Next-Generation Linux Firewall with IDS 3D Cyber-City, "
+                "Photonic MTP Security, Process Lineage Provenance, Geo-Blocking, Micro-Freezing & Deception Honeypot\n\nCreated by Vitorius"
+            ),
             copyright="© 2026 Vitorius",
             license_type=Gtk.License.MIT_X11,
         )

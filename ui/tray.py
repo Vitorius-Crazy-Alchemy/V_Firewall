@@ -14,6 +14,8 @@ gi.require_version('Gtk', '4.0')
 gi.require_version('GdkPixbuf', '2.0')
 from gi.repository import Gio, GLib, GdkPixbuf
 
+from backend.version import VERSION, CODENAME
+
 logger = logging.getLogger('vfirewall.tray')
 
 STATUS_NOTIFIER_ITEM_XML = """
@@ -156,11 +158,13 @@ class DBusMenuManager:
         return [
             (1, {"label": "Open V Firewall", "icon-name": "v-firewall", "enabled": True}),
             (2, {"type": "separator"}),
-            (3, {"label": f"Status: {'CRITICAL (Cut)' if is_panic else 'Protected'} ({profile}) • v3.4 GEOS", "enabled": False}),
+            (3, {"label": f"Status: {'CRITICAL (Cut)' if is_panic else 'Protected'} ({profile}) • v{VERSION} {CODENAME}", "enabled": False}),
             (4, {"label": panic_label, "toggle-type": "checkmark", "toggle-state": 1 if is_panic else 0, "enabled": True}),
             (5, {"label": "Reload Rules", "enabled": True}),
             (6, {"type": "separator"}),
             (7, {"label": "Live Network Monitor", "icon-name": "utilities-system-monitor", "enabled": True}),
+            (12, {"label": "Photonic MTP Engine", "icon-name": "network-wired", "enabled": True}),
+            (13, {"label": "IDS 3D Cyber-City", "icon-name": "security-high", "enabled": True}),
             (8, {"label": "Security Profiles", "icon-name": "emblem-system", "enabled": True}),
             (9, {"label": "Settings", "icon-name": "preferences-system", "enabled": True}),
             (10, {"type": "separator"}),
@@ -391,7 +395,7 @@ class SystemTrayIndicator:
             'AttentionIconName': GLib.Variant('s', 'dialog-warning'),
             'AttentionIconPixmap': GLib.Variant('a(iiay)', self._panic_pixmaps),
             'AttentionMovieName': GLib.Variant('s', ''),
-            'ToolTip': GLib.Variant('(sa(iiay)ss)', (icon_name, [], 'V Firewall v3.4 (GEOS)', desc)),
+            'ToolTip': GLib.Variant('(sa(iiay)ss)', (icon_name, [], f'V Firewall v{VERSION} ({CODENAME})', desc)),
             'ItemIsMenu': GLib.Variant('b', False),
             'Menu': GLib.Variant('o', '/MenuBar'),
         }
@@ -450,6 +454,10 @@ class SystemTrayIndicator:
             self._reload_firewall_from_tray()
         elif item_id == 7:
             self._open_page('monitor')
+        elif item_id == 12:
+            self._open_page('photonic')
+        elif item_id == 13:
+            self._open_page('ids_city')
         elif item_id == 8:
             self._open_page('profiles')
         elif item_id == 9:

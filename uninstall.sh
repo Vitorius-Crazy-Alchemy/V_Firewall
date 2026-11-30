@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Uninstallation script for V Firewall on Fedora Linux
-# Version: 3.4 (GEOS)
+# Uninstallation script for V Firewall on Fedora / Bazzite Linux
+# Version: 4.0 (Gibson)
 # License: MIT
 
 set -e
@@ -35,7 +35,16 @@ for size in 16 24 32 48 64 128 256 512; do
     done
 done
 
-# 4. Refresh caches
+# 4. Optional helper cleanup
+if [ "${1:-}" = "--purge-policy" ]; then
+    pkexec bash -c "
+        rm -f /usr/libexec/v-firewall-helper /usr/local/libexec/v-firewall-helper \
+              /usr/share/polkit-1/actions/com.v.firewall.policy /etc/polkit-1/actions/com.v.firewall.policy \
+              /usr/local/share/polkit-1/actions/com.v.firewall.policy
+    " 2>/dev/null || true
+fi
+
+# 5. Refresh caches
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APPS_DIR" 2>/dev/null || true
 fi

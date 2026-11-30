@@ -11,10 +11,52 @@ import os
 from pathlib import Path
 import logging
 
-__version__ = '3.4'
-__codename__ = 'GEOS'
-__author__ = 'Vitorius'
-__license__ = 'MIT'
+# Ensure project root is in sys.path before local imports
+PROJECT_DIR = Path(__file__).resolve().parent
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
+
+from backend.version import VERSION, CODENAME, AUTHOR, LICENSE
+
+__version__ = VERSION
+__codename__ = CODENAME
+__author__ = AUTHOR
+__license__ = LICENSE
+
+
+def _run_photon_knock_cli(argv: list[str]) -> int:
+    """Headless CLI client for sending an authenticated Photonic Phase-Lock knock."""
+    import argparse
+    from backend.photonic.phaselock import send_phase_knock
+
+    parser = argparse.ArgumentParser(prog='main.py --photon-knock', add_help=True)
+    parser.add_argument('--photon-knock', nargs=2, metavar=('HOST', 'PORT'), required=True)
+    parser.add_argument('--proto', choices=['tcp', 'udp'], default='tcp')
+    parser.add_argument('--epoch-sec', type=int, default=30)
+    parser.add_argument('--seed-hex', default='')
+    parser.add_argument('--seed-file', default=str(Path.home() / '.config' / 'v-firewall' / 'photonic_seed.key'))
+    args = parser.parse_args(argv)
+
+    host, port_raw = args.photon_knock
+    target_port = int(port_raw)
+    if args.seed_hex:
+        seed = bytes.fromhex(args.seed_hex.strip())
+    else:
+        seed = bytes.fromhex(Path(args.seed_file).expanduser().read_text(encoding='utf-8').strip())
+
+    ok, udp_port, detail = send_phase_knock(
+        seed=seed,
+        host=host,
+        target_port=target_port,
+        protocol=args.proto,
+        epoch_sec=args.epoch_sec,
+    )
+    if ok:
+        print(f"✓ Photonic Phase-Lock ACK via UDP :{udp_port} — {detail}")
+        return 0
+    print(f"✗ Phase-Lock knock failed via UDP :{udp_port} — {detail}")
+    return 1
+
 
 if __name__ == '__main__':
     if '--help' in sys.argv or '-h' in sys.argv:
@@ -24,6 +66,7 @@ if __name__ == '__main__':
             "Options:\n"
             "  -m, --minimized, --tray, --start-minimized  Start minimized to system tray\n"
             "  --unpanic, --disable-panic                  Disable panic mode and restore traffic\n"
+            "  --photon-knock HOST PORT                    Send Photonic Phase-Lock UDP knock\n"
             "  -v, --version                               Show version information\n"
             "  -h, --help                                  Show this help message"
         )
@@ -33,10 +76,8 @@ if __name__ == '__main__':
         print(f"V Firewall v{__version__} ({__codename__})")
         sys.exit(0)
 
-# Ensure project root is in sys.path
-PROJECT_DIR = Path(__file__).resolve().parent
-if str(PROJECT_DIR) not in sys.path:
-    sys.path.insert(0, str(PROJECT_DIR))
+    if '--photon-knock' in sys.argv:
+        sys.exit(_run_photon_knock_cli(sys.argv[1:]))
 
 # Setup logging
 logging.basicConfig(
@@ -131,7 +172,7 @@ def ensure_desktop_integration():
 Version=1.5
 Name=V Firewall
 GenericName=Next-Gen Linux Firewall
-Comment=Next-generation Linux firewall with Process Lineage Provenance, Micro-Freezing & Deception Honeypot
+Comment=V Firewall {VERSION} ({CODENAME}) — Next-generation Linux firewall with IDS 3D Cyber-City, Photonic MTP Security, Process Lineage Provenance, Micro-Freezing & Deception Honeypot
 Exec="{run_script}"
 Path={PROJECT_DIR}
 Icon=v-firewall
@@ -140,7 +181,7 @@ Type=Application
 Categories=System;Security;Settings;Network;
 StartupNotify=true
 StartupWMClass=com.v.firewall
-Keywords=firewall;security;network;fedora;rules;ports;monitor;honeypot;lineage;v-firewall;
+Keywords=firewall;security;network;fedora;bazzite;ids;cybercity;3d;photonic;mtp;rules;ports;monitor;honeypot;lineage;v-firewall;
 X-KDE-SubstituteUID=false
 """
             desktop_file.write_text(desktop_content, encoding='utf-8')
@@ -186,7 +227,7 @@ X-KDE-SubstituteUID=false
 Version=1.5
 Name=V Firewall
 GenericName=Next-Gen Linux Firewall
-Comment=Next-generation Linux firewall with Process Lineage Provenance, Micro-Freezing & Deception Honeypot
+Comment=V Firewall {VERSION} ({CODENAME}) — Next-generation Linux firewall with IDS 3D Cyber-City, Photonic MTP Security, Process Lineage Provenance, Micro-Freezing & Deception Honeypot
 Exec="{run_script}" --minimized
 Path={PROJECT_DIR}
 Icon=v-firewall

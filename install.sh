@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Installation script for V Firewall on Fedora Linux
-# Version: 3.4 (GEOS)
+# Installation script for V Firewall on Fedora / Bazzite Linux
+# Version: 4.0 (Gibson)
 # License: MIT
 
 set -e
@@ -10,7 +10,7 @@ APPS_DIR="$HOME/.local/share/applications"
 ICONS_BASE="$HOME/.local/share/icons/hicolor"
 DESKTOP_DIR="$HOME/Desktop"
 
-echo "=== Installing V Firewall v3.4 (GEOS) ==="
+echo "=== Installing V Firewall v4.0 (Gibson) ==="
 
 # Terminate any running instances and clear stale sockets before upgrade
 pkill -f "$SCRIPT_DIR/main.py" 2>/dev/null || true
@@ -41,7 +41,7 @@ DESKTOP_FILE_CONTENT="[Desktop Entry]
 Version=1.5
 Name=V Firewall
 GenericName=Next-Gen Linux Firewall
-Comment=Next-generation Linux firewall with Process Lineage Provenance, Micro-Freezing & Deception Honeypot
+Comment=V Firewall 4.0 (Gibson) — Next-generation Linux firewall with IDS 3D Cyber-City, Photonic MTP Security, Process Lineage Provenance, Micro-Freezing & Deception Honeypot
 Exec=\"$SCRIPT_DIR/run.sh\"
 Path=$SCRIPT_DIR
 Icon=v-firewall
@@ -50,7 +50,7 @@ Type=Application
 Categories=System;Security;Settings;Network;
 StartupNotify=true
 StartupWMClass=com.v.firewall
-Keywords=firewall;security;network;fedora;rules;ports;monitor;honeypot;lineage;v-firewall;
+Keywords=firewall;security;network;fedora;bazzite;ids;cybercity;3d;photonic;mtp;rules;ports;monitor;honeypot;lineage;v-firewall;
 X-KDE-SubstituteUID=false
 "
 
@@ -77,13 +77,25 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -f -t "$ICONS_BASE" 2>/dev/null || true
 fi
 
-# 6. Optional system-wide Polkit helper installation (run with --install-policy)
+# 6. Optional system-wide Polkit helper installation (supports immutable /usr on Bazzite/Kinoite)
 if [ "${1:-}" = "--install-policy" ]; then
     echo "Installing Polkit policy and privileged helper..."
+    if [ -w /usr ] 2>/dev/null || ! findmnt -n -o OPTIONS /usr 2>/dev/null | grep -qw ro; then
+        HELPER_DEST="/usr/libexec/v-firewall-helper"
+        POLICY_DEST="/usr/share/polkit-1/actions/com.v.firewall.policy"
+    else
+        echo "Detected read-only /usr (immutable ostree/Bazzite) — using /usr/local/libexec and /etc/polkit-1/actions"
+        HELPER_DEST="/usr/local/libexec/v-firewall-helper"
+        POLICY_DEST="/etc/polkit-1/actions/com.v.firewall.policy"
+    fi
+    TMP_POLICY="$(mktemp)"
+    sed "s|/usr/libexec/v-firewall-helper|${HELPER_DEST}|g" "$SCRIPT_DIR/policy/com.v.firewall.policy" > "$TMP_POLICY"
     pkexec bash -c "
-        install -m 0755 '$SCRIPT_DIR/backend/privileged_helper.py' /usr/libexec/v-firewall-helper &&
-        install -m 0644 '$SCRIPT_DIR/policy/com.v.firewall.policy' /usr/share/polkit-1/actions/com.v.firewall.policy
+        mkdir -p \"\$(dirname '$HELPER_DEST')\" \"\$(dirname '$POLICY_DEST')\" &&
+        install -m 0755 '$SCRIPT_DIR/backend/privileged_helper.py' '$HELPER_DEST' &&
+        install -m 0644 '$TMP_POLICY' '$POLICY_DEST'
     "
+    rm -f "$TMP_POLICY"
 fi
 
-echo "✓ V Firewall v3.4 (GEOS) installed successfully!"
+echo "✓ V Firewall v4.0 (Gibson) installed successfully!"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # V Firewall - Robust GUI Launcher
-# Version: 3.4 (GEOS)
+# Version: 4.0 (Gibson)
 # License: MIT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,7 +38,7 @@ cat <<EOF > "$APPS_DIR/v-firewall.desktop"
 Version=1.5
 Name=V Firewall
 GenericName=Next-Gen Linux Firewall
-Comment=Next-generation Linux firewall with Process Lineage Provenance, Micro-Freezing & Deception Honeypot
+Comment=V Firewall 4.0 (Gibson) — Next-generation Linux firewall with IDS 3D Cyber-City, Photonic MTP Security, Process Lineage Provenance, Micro-Freezing & Deception Honeypot
 Exec="$SCRIPT_DIR/run.sh"
 Path=$SCRIPT_DIR
 Icon=v-firewall
@@ -47,7 +47,7 @@ Type=Application
 Categories=System;Security;Settings;Network;
 StartupNotify=true
 StartupWMClass=com.v.firewall
-Keywords=firewall;security;network;fedora;rules;ports;monitor;honeypot;lineage;v-firewall;
+Keywords=firewall;security;network;fedora;bazzite;ids;cybercity;3d;photonic;mtp;rules;ports;monitor;honeypot;lineage;v-firewall;
 X-KDE-SubstituteUID=false
 EOF
 
