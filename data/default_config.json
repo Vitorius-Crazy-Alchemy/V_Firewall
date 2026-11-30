@@ -1,6 +1,6 @@
 {
-  "version": "3.4",
-  "codename": "GEOS",
+  "version": "4.0",
+  "codename": "Gibson",
   "app_name": "V Firewall",
   "developer": "Created by Vitorius",
   "license": "MIT",
@@ -103,6 +103,17 @@
     "honeypot_ban_duration_hours": 24,
     "honeypot_tarpit_mode": true,
     "honeypot_notify_on_probe": true,
-    "honeypot_decoys": ["ssh", "http", "telnet"]
+    "honeypot_decoys": ["ssh", "http", "telnet"],
+    "photonic_enabled": true,
+    "photonic_coherence_enabled": true,
+    "photonic_phaselock_enabled": false,
+    "photonic_phaselock_epoch_sec": 30,
+    "photonic_phaselock_ports": [22, 9090],
+    "photonic_phaselock_lease_minutes": 15,
+    "photonic_wdm_enabled": false,
+    "photonic_auto_vpn_lock": false,
+    "photonic_prism_refract": true,
+    "ids_always_monitor": true,
+    "ids_include_multicast": false
   }
 }
