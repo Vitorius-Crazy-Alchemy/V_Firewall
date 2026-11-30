@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # V Firewall - Robust GUI Launcher
-# Version: 3.0 (GEOS)
+# Version: 3.4 (GEOS)
 # License: MIT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,13 +52,14 @@ X-KDE-SubstituteUID=false
 EOF
 
 cp "$APPS_DIR/v-firewall.desktop" "$APPS_DIR/com.v.firewall.desktop" 2>/dev/null || true
-cp "$APPS_DIR/v-firewall.desktop" "$DESKTOP_DIR/v-firewall.desktop" 2>/dev/null || true
-chmod +x "$APPS_DIR/v-firewall.desktop" "$APPS_DIR/com.v.firewall.desktop" "$DESKTOP_DIR/v-firewall.desktop" 2>/dev/null || true
-
-# Mark trusted on GNOME Desktop if gio is present
-if command -v gio >/dev/null 2>&1; then
-    gio set "$DESKTOP_DIR/v-firewall.desktop" metadata::trusted true 2>/dev/null || true
+if [ -d "$DESKTOP_DIR" ]; then
+    cp "$APPS_DIR/v-firewall.desktop" "$DESKTOP_DIR/v-firewall.desktop" 2>/dev/null || true
+    chmod +x "$DESKTOP_DIR/v-firewall.desktop" 2>/dev/null || true
+    if command -v gio >/dev/null 2>&1; then
+        gio set "$DESKTOP_DIR/v-firewall.desktop" metadata::trusted true 2>/dev/null || true
+    fi
 fi
+chmod +x "$APPS_DIR/v-firewall.desktop" "$APPS_DIR/com.v.firewall.desktop" 2>/dev/null || true
 
 (
     command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$ICONS_BASE" 2>/dev/null
@@ -72,7 +73,12 @@ export GIO_LAUNCHED_DESKTOP_FILE="$APPS_DIR/v-firewall.desktop"
 export GIO_LAUNCHED_DESKTOP_FILE_PID=$$
 export XDG_DATA_DIRS="$SCRIPT_DIR/share:$HOME/.local/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 
-LOG_FILE="/tmp/v-firewall.log"
+if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+    LOG_FILE="$XDG_RUNTIME_DIR/v-firewall.log"
+else
+    LOG_FILE="$HOME/.local/share/v-firewall/logs/launcher.log"
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || LOG_FILE="/tmp/v-firewall-$(id -u).log"
+fi
 echo "=== Starting V Firewall at $(date) ===" > "$LOG_FILE"
 echo "Current directory: $SCRIPT_DIR" >> "$LOG_FILE"
 echo "DISPLAY: $DISPLAY" >> "$LOG_FILE"

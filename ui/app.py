@@ -58,6 +58,7 @@ class SingleInstanceServer:
         while self._running:
             try:
                 conn, _ = self._server.accept()
+                conn.settimeout(1.0)
                 data = conn.recv(128).decode("utf-8", errors="ignore").strip()
                 if "PRESENT" in data:
                     GLib.idle_add(self._present_app)
@@ -119,8 +120,14 @@ class VitoriusFirewallApp(Adw.Application):
         # Initialize Honeypot Deception Engine
         from backend.honeypot.engine import DeceptionEngine
         def _notify_honeypot(msg, is_critical):
+            if not is_critical and not self.profiles.get_setting("honeypot_notify_on_probe", True):
+                return
             if self.win:
-                GLib.idle_add(lambda: self.win._show_toast(msg))
+                def _toast():
+                    if self.win:
+                        self.win._show_toast(msg)
+                    return False
+                GLib.idle_add(_toast)
             if self.tray and is_critical:
                 try:
                     self.tray.show_notification("Honeypot Alert", msg)
@@ -146,10 +153,18 @@ class VitoriusFirewallApp(Adw.Application):
         self.lineage_resolver = LineageResolver()
         self.process_freezer = ProcessFreezer()
         self.lineage_policy = LineagePolicyEngine()
+        def _toast_cb(msg):
+            if self.win:
+                def _do():
+                    if self.win:
+                        self.win._show_toast(msg)
+                    return False
+                GLib.idle_add(_do)
+
         self.ephemeral_leases = EphemeralLeaseManager(
             firewall_core=self.core,
             fw_logger=self.fw_logger,
-            notify_callback=lambda msg: GLib.idle_add(lambda: self.win._show_toast(msg)) if self.win else None
+            notify_callback=_toast_cb
         )
         self.lineage_enforcer = LineageEnforcer(
             resolver=self.lineage_resolver,
@@ -166,7 +181,7 @@ class VitoriusFirewallApp(Adw.Application):
         from backend.ids import IdsLogMonitor
         self.ids_monitor = IdsLogMonitor(
             fw_logger=self.fw_logger,
-            notify_callback=lambda msg: GLib.idle_add(lambda: self.win._show_toast(msg)) if self.win else None,
+            notify_callback=_toast_cb,
         )
         active_prof_name = self.profiles.get_active_profile()
         if active_prof_name:
@@ -272,6 +287,11 @@ class VitoriusFirewallApp(Adw.Application):
                 self.honeypot.stop()
             except Exception:
                 pass
+        if getattr(self, 'tray', None) and hasattr(self.tray, 'destroy'):
+            try:
+                self.tray.destroy()
+            except Exception:
+                pass
         if self._is_holding:
             self._is_holding = False
             self.release()
@@ -370,23 +390,24 @@ class MainWindow(Adw.ApplicationWindow):
         except Exception as e:
             logger.error(f"Error in startup service scan: {e}")
 
-    def trigger_service_scan(self, on_finish=None):
+    def trigger_service_scan(self, on_finish=None, silent: bool = False):
         """Manually trigger background service scan with callback."""
         def worker():
             try:
                 items = self.scanner.scan(self.app.core, self.app.profiles, self.app.monitor)
                 def done():
-                    self._on_scan_completed(items, is_startup=False)
+                    self._on_scan_completed(items, is_startup=False, silent=silent)
                     if on_finish:
                         on_finish(items)
+                    return False
                 GLib.idle_add(done)
             except Exception as e:
                 logger.error(f"Error in triggered service scan: {e}")
                 if on_finish:
-                    GLib.idle_add(lambda: on_finish([]))
+                    GLib.idle_add(lambda: on_finish([]) or False)
         threading.Thread(target=worker, daemon=True, name="manual-scanner").start()
 
-    def _on_scan_completed(self, items, is_startup=False):
+    def _on_scan_completed(self, items, is_startup=False, silent: bool = False):
         try:
             apps_page = self._pages.get('apps')
             if apps_page and hasattr(apps_page, 'set_scanned_items'):
@@ -399,10 +420,11 @@ class MainWindow(Adw.ApplicationWindow):
             active_count = sum(1 for i in items if i.is_running)
             blocked_count = sum(1 for i in items if not i.is_enabled)
 
-            if is_startup:
-                self._show_toast(f"🛡️ Auto-scan: {len(items)} services & apps ({active_count} active)")
-            else:
-                self._show_toast(f"Scan complete: {len(items)} services & apps ({active_count} active, {blocked_count} blocked)")
+            if not silent:
+                if is_startup:
+                    self._show_toast(f"🛡️ Auto-scan: {len(items)} services & apps ({active_count} active)")
+                else:
+                    self._show_toast(f"Scan complete: {len(items)} services & apps ({active_count} active, {blocked_count} blocked)")
         except Exception as e:
             logger.debug(f"Error handling scan completion: {e}")
 
@@ -541,7 +563,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         # About button
         about_btn = Gtk.Button(icon_name='help-about-symbolic')
-        about_btn.set_tooltip_text('About V Firewall v3.0 (GEOS)')
+        about_btn.set_tooltip_text('About V Firewall v3.4 (GEOS)')
         about_btn.connect('clicked', lambda b: self._show_about_dialog())
         content_header.pack_end(about_btn)
 
@@ -712,11 +734,13 @@ class MainWindow(Adw.ApplicationWindow):
                 if ok:
                     self.app.fw_logger.log_event('firewall_reloaded', 'info', 'Firewall rules reloaded')
                     self._show_toast('Firewall rules reloaded')
+                    self._update_status()
                     page = self._pages.get(self._stack.get_visible_child_name())
                     if page and hasattr(page, 'refresh'):
                         page.refresh()
                 else:
                     self._show_toast('Reload: Authorization cancelled or failed')
+                return False
             GLib.idle_add(done)
         threading.Thread(target=worker, daemon=True).start()
 
@@ -781,9 +805,11 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _on_refresh_tick(self):
         """Periodic UI refresh and active network policy enforcement."""
-        # Active watchdog: enforce policy on blocked applications in background
-        if getattr(self.app, 'profiles', None):
+        # Active watchdog: enforce policy on blocked applications in background only when blocks exist
+        if getattr(self.app, 'profiles', None) and self.app.profiles.get_blocked_apps():
             threading.Thread(target=self._enforce_blocked_apps, daemon=True, name="block-enforce").start()
+        elif self._enforced_units:
+            self._enforced_units.clear()
 
         # Reap expired ephemeral network leases off the main thread (LineageGuard)
         lease_mgr = getattr(self.app, 'ephemeral_leases', None)
@@ -835,8 +861,12 @@ class MainWindow(Adw.ApplicationWindow):
                     for pn in defn.get('process_names', []):
                         target_procs.add(pn.lower())
 
+            own_pid = os.getpid()
             for p in psutil.process_iter(['pid', 'name', 'cmdline', 'exe']):
                 try:
+                    pid = p.info.get('pid')
+                    if not pid or pid == own_pid:
+                        continue
                     pname = (p.info.get('name') or '').lower()
                     pexe = (p.info.get('exe') or '').lower()
                     pcmd = ' '.join(p.info.get('cmdline') or []).lower()
@@ -853,8 +883,8 @@ class MainWindow(Adw.ApplicationWindow):
                             subprocess.run(['ss', '-K', f'sport = :{conn.laddr.port}'],
                                            capture_output=True, timeout=0.5)
 
-                    # Tag cgroup with IPAddressDeny=any once per unit (skip critical system units)
-                    cg_file = f'/proc/{p.info["pid"]}/cgroup'
+                    # Tag cgroup with IPAddressDeny=any once per unit (skip critical system units/slices)
+                    cg_file = f'/proc/{pid}/cgroup'
                     if os.path.exists(cg_file):
                         with open(cg_file, 'r') as f:
                             for line in f:
@@ -864,7 +894,7 @@ class MainWindow(Adw.ApplicationWindow):
                                     if (
                                         unit
                                         and (unit.endswith('.scope') or unit.endswith('.service'))
-                                        and not any(unit.startswith(pr) for pr in FirewallCore._PROTECTED_UNITS)
+                                        and not FirewallCore._is_protected_unit_or_slice(unit)
                                         and unit not in self._enforced_units
                                     ):
                                         self._enforced_units.add(unit)
@@ -885,8 +915,8 @@ class MainWindow(Adw.ApplicationWindow):
             application_icon="v-firewall",
             developer_name="Created by Vitorius",
             developers=["Vitorius"],
-            version="3.0 (GEOS)",
-            comments="V Firewall 3.0 'GEOS' — Next-Generation Linux Firewall with Process Lineage Provenance, Geo-Blocking, IDS, Micro-Freezing & Deception Honeypot\n\nCreated by Vitorius",
+            version="3.4 (GEOS)",
+            comments="V Firewall 3.4 'GEOS' — Next-Generation Linux Firewall with Process Lineage Provenance, Geo-Blocking, IDS, Micro-Freezing & Deception Honeypot\n\nCreated by Vitorius",
             copyright="© 2026 Vitorius",
             license_type=Gtk.License.MIT_X11,
         )
@@ -965,7 +995,7 @@ class MainWindow(Adw.ApplicationWindow):
         win.present()
 
     def _show_toast(self, text: str):
-        safe_text = re.sub(r'&(?!(?:amp|lt|gt|quot|apos);)', '&amp;', text)
+        safe_text = GLib.markup_escape_text(str(text))
         toast = Adw.Toast(title=safe_text, timeout=3)
         if hasattr(self, '_toast_overlay') and self._toast_overlay:
             self._toast_overlay.add_toast(toast)
@@ -995,6 +1025,10 @@ class MainWindow(Adw.ApplicationWindow):
         dialog.set_default_response("lease")
 
         def on_resp(d, resp):
+            if resp not in ("lease", "trust", "kill"):
+                if alert.frozen:
+                    self._show_toast(f"Process {alert.process_name} remains frozen in LineageGuard")
+                return
             def worker():
                 if resp == "lease":
                     self.app.ephemeral_leases.grant_lease(
@@ -1037,8 +1071,10 @@ class MainWindow(Adw.ApplicationWindow):
             if not row:
                 break
             if getattr(row, 'item_id', '') == page_id:
-                self._nav_list.select_row(row)
-                self._on_nav_selected(self._nav_list, row)
+                if self._nav_list.get_selected_row() is row:
+                    self._on_nav_selected(self._nav_list, row)
+                else:
+                    self._nav_list.select_row(row)
                 break
             i += 1
 

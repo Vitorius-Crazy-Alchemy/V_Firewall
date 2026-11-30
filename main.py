@@ -11,10 +11,27 @@ import os
 from pathlib import Path
 import logging
 
-__version__ = '3.0'
+__version__ = '3.4'
 __codename__ = 'GEOS'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
+
+if __name__ == '__main__':
+    if '--help' in sys.argv or '-h' in sys.argv:
+        print(
+            f"V Firewall v{__version__} ({__codename__})\n"
+            "Usage: main.py [OPTIONS]\n\n"
+            "Options:\n"
+            "  -m, --minimized, --tray, --start-minimized  Start minimized to system tray\n"
+            "  --unpanic, --disable-panic                  Disable panic mode and restore traffic\n"
+            "  -v, --version                               Show version information\n"
+            "  -h, --help                                  Show this help message"
+        )
+        sys.exit(0)
+
+    if '--version' in sys.argv or '-v' in sys.argv:
+        print(f"V Firewall v{__version__} ({__codename__})")
+        sys.exit(0)
 
 # Ensure project root is in sys.path
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -78,8 +95,17 @@ def ensure_desktop_integration():
         desktop_dir = Path.home() / 'Desktop'
         desktop_file = user_apps / 'v-firewall.desktop'
         icon_file = user_icons / 'scalable' / 'apps' / 'v-firewall.svg'
+        run_script = PROJECT_DIR / 'run.sh'
 
-        if not desktop_file.exists() or not icon_file.exists():
+        needs_desktop_sync = (not desktop_file.exists()) or (not icon_file.exists())
+        if not needs_desktop_sync and desktop_file.is_file():
+            try:
+                if f'Exec="{run_script}"' not in desktop_file.read_text(encoding='utf-8'):
+                    needs_desktop_sync = True
+            except Exception:
+                pass
+
+        if needs_desktop_sync:
             import shutil, subprocess
             user_apps.mkdir(parents=True, exist_ok=True)
             (user_icons / 'scalable' / 'apps').mkdir(parents=True, exist_ok=True)
@@ -101,7 +127,6 @@ def ensure_desktop_integration():
                     shutil.copy2(png_src, target_dir / 'v-firewall.png')
                     shutil.copy2(png_src, target_dir / 'com.v.firewall.png')
 
-            run_script = PROJECT_DIR / 'run.sh'
             desktop_content = f"""[Desktop Entry]
 Version=1.5
 Name=V Firewall
@@ -120,18 +145,21 @@ X-KDE-SubstituteUID=false
 """
             desktop_file.write_text(desktop_content, encoding='utf-8')
             (user_apps / 'com.v.firewall.desktop').write_text(desktop_content, encoding='utf-8')
-            desktop_launcher = desktop_dir / 'v-firewall.desktop'
-            desktop_launcher.write_text(desktop_content, encoding='utf-8')
-            desktop_launcher.chmod(0o755)
+            desktop_launcher = desktop_dir / 'v-firewall.desktop' if desktop_dir.is_dir() else None
+            if desktop_launcher is not None:
+                desktop_launcher.write_text(desktop_content, encoding='utf-8')
+                desktop_launcher.chmod(0o755)
 
             def _refresh_caches():
-                for cmd in [
+                cmds = [
                     ['gtk-update-icon-cache', '-f', '-t', str(user_icons)],
                     ['update-desktop-database', str(user_apps)],
-                    ['gio', 'set', str(desktop_launcher), 'metadata::trusted', 'true'],
                     ['kbuildsycoca6'],
                     ['kbuildsycoca5']
-                ]:
+                ]
+                if desktop_launcher is not None:
+                    cmds.append(['gio', 'set', str(desktop_launcher), 'metadata::trusted', 'true'])
+                for cmd in cmds:
                     try:
                         subprocess.run(cmd, capture_output=True, timeout=3.0)
                     except Exception:
@@ -149,7 +177,8 @@ X-KDE-SubstituteUID=false
             try:
                 with open(config_path, 'r', encoding='utf-8') as f:
                     cfg = json.load(f)
-                if cfg.get('settings', {}).get('autostart', False):
+                settings_cfg = cfg.get('settings', {})
+                if settings_cfg.get('autostart', settings_cfg.get('auto_start', False)):
                     autostart_dir = Path.home() / '.config' / 'autostart'
                     autostart_file = autostart_dir / 'v-firewall.desktop'
                     run_script = PROJECT_DIR / 'run.sh'

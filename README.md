@@ -1,18 +1,21 @@
-# V Firewall (v3.0 — Codename: GEOS)
+# V Firewall (v3.4 — Codename: GEOS)
 
 **V Firewall** is a Linux desktop security management suite built with **Python 3**, **GTK 4**, and **Libadwaita**. Rather than replacing Linux packet filtering, it acts as a desktop control plane around **`firewalld`** (`firewall-cmd` and read-only D-Bus), **`nftables`**, **`systemd`/cgroups**, **`iproute2` (`ss`/`ip`)**, **`flatpak`**, and **Polkit (`pkexec`)**, combined with real-time socket monitoring, process ancestry auditing (**LineageGuard**), offline IPSet geo-blocking, kernel log IDS monitoring, and an unprivileged async **Deception & Honeypot** engine.
 
-> **Version:** `3.0` (`GEOS`) • **Package Version:** `3.0.0` • **Author:** Vitorius • **License:** [MIT](LICENSE)
+> **Version:** `3.4` (`GEOS`) • **Package Version:** `3.4.0` • **Author:** Vitorius • **License:** [MIT](LICENSE)
 
 ---
 
-## What's New in v3.0 (GEOS)
+## What's New in v3.4 (GEOS)
 
-- **LineageGuard Live Enforcement (`LineageEnforcer`)**: Connects `NetworkMonitor` snapshots to `/proc/[pid]` process-tree analysis (`LineageResolver`) and policy rules (`LineagePolicyEngine`). When an unsanctioned current-user process tree initiates external network traffic, its process group can be micro-frozen via `SIGSTOP` (`ProcessFreezer`) and triaged interactively (`Grant Lease`, `Trust Lineage`, or `Terminate & Block`).
+- **Hardened Firewall Control & Snapshot Restore**: Fixed `unblock_ip` structured helper routing (`unblock_ip` vs `block_ip`), added pre-`pkexec` validation for zones, ports/ranges (`1–65535`), protocols, rich rules, and forward ports, added `iptables` (`lo:hi`) and `ss -K` port-range handling, protected session/user cgroup slices and own PID from self-blocking, and updated `import_rules` (`1.0`–`3.4`) to clear stale rules in restored zones cleanly.
+- **LineageGuard Live Enforcement (`LineageEnforcer`)**: Connects `NetworkMonitor` snapshots to `/proc/[pid]` process-tree analysis (`LineageResolver`, checking both `comm` and `exe` basenames) and policy rules (`LineagePolicyEngine`). Handles IPv4-mapped dual-stack loopback (`::ffff:127.0.0.1`), protects V Firewall's own PGID in `ProcessFreezer` (with `PermissionError` PID-only resume/kill fallback), and manages self-destructing `EphemeralLeaseManager` runtime rules.
 - **Country Geo-Blocking (`GeoBlockManager`)**: Builds `firewalld` `hash:net` IPSets (`vfw_geo_<CC>`) and zone drop rich rules from local IPv4 `.zone` files (`~/.local/share/v-firewall/geoip/`, `/usr/share/GeoIP/`, `/var/lib/GeoIP/`) with built-in offline fallback CIDRs (`CN`, `RU`, `KP`, `IR`, `SY`, `CU`), automatically cleaned up across zones when switching profiles.
-- **IDS Kernel Log Monitor (`IdsLogMonitor`)**: Streams `journalctl -k -f -n 0 -o cat` when an IDS-enabled profile (`Corporate`, `Maximum Security`) is active, detecting port-scan and denied-packet bursts and logging/alerting with per-IP cooldowns.
-- **Native `firewalld` D-Bus Read Path (`FirewallDbusClient`)**: Queries zones, active zones, default zone, panic state, and `getZoneSettings2` over `org.fedoraproject.FirewallD1` via `Gio.DBusProxy`, automatically falling back to `firewall-cmd` if D-Bus is unavailable.
-- **Allowlisted Privileged Helper & Polkit Policy**: Adds `backend/privileged_helper.py` and `policy/com.v.firewall.policy` (`com.v.firewall.pkexec.helper`) so structured JSON rule operations run via `argv` lists (`shell=False`) instead of raw shell snippets when installed via `install.sh --install-policy`.
+- **IDS Kernel Log Monitor (`IdsLogMonitor`)**: Streams `journalctl -k -f -n 0 -o cat` when an IDS-enabled profile (`Corporate`, `Maximum Security`) is active, detecting port-scan and denied-packet bursts on first occurrence, normalizing IPv4-mapped loopback sources, and supporting thread-safe restarts.
+- **Unified Network Monitor & Accurate App/Service Discovery**: Aligns `psutil` UDP socket state (`NONE` → `ACTIVE`) with `/proc/net`, clears removed interfaces from `BandwidthTracker`, parses `ss` listening columns accurately, respects user-over-system Flatpak override precedence (`--share=network` on restore), uses `systemctl try-restart` so inactive daemons stay stopped, and detects disabled services in `drop`/empty zones.
+- **Deception & Honeypot Engine Upgrades**: Integrates `OSMorpher` across `SSH`, `HTTP`, `Telnet`, and `LiquidProtocolDecoy` (`FTP`/`SMTP`/`VNC`/`RDP`), fixes 64-byte SMB2 header + 65-byte Negotiate Response framing, adds RESP multibulk (`*N`) parsing to `RedisDecoy`, prioritizes staged `/backups/<file>` canary downloads ahead of UA-based `ScannerDeflator` tarpits, separates TCP vs UDP checks in `HoneypotArbiter`, and synchronizes runtime decoy toggles with kernel redirections.
+- **Native `firewalld` D-Bus Read Path & Allowlisted Polkit Helper**: Queries zones, active zones, default zone, panic state, and `getZoneSettings2` over `org.fedoraproject.FirewallD1` via `Gio.DBusProxy` (`DO_NOT_AUTO_START`, CLI fallback) alongside `backend/privileged_helper.py` (`com.v.firewall.pkexec.helper`).
+- **GTK4/Libadwaita UI, System Tray & CLI Polish**: Fixes tray left-click minimize/restore (`hold_app`/`release_app`), adds dynamic `AboutToShow` menu updates and `children-display` dbusmenu layout, prevents double navigation refreshes, escapes toast Pango markup, validates dialog inputs before `pkexec`, debounces log search, and adds `--help` / `--version` CLI flags without creating user config directories on query.
 
 ---
 
@@ -24,11 +27,11 @@
 - **IP & CIDR Blocking**: Validates IPv4/IPv6 addresses and CIDRs via Python `ipaddress`, rejects traffic in both zone rich rules (`source`/`destination`) and `--direct` `INPUT`/`OUTPUT` chains, and terminates active sockets via `ss -K`.
 - **Multi-Layer Application Blocking (`block_application` / `block_app`)**: Blocking a service or desktop application does not rely on a single mechanism:
   - Kills active application sockets with `ss -K`.
-  - Applies Flatpak network restrictions (`flatpak override --unshare=network` and `flatpak kill`) for discovered Flatpak apps.
-  - Injects `iptables` cgroup path (`-m cgroup --path ...`) and `systemctl [--user] set-property --runtime ... IPAddressDeny=any` constraints while skipping protected system units (`init.scope`, `systemd-`, `dbus`, `NetworkManager`, `polkit`, `firewalld`, session scopes).
+  - Applies Flatpak network restrictions (`flatpak override --unshare=network` and `flatpak kill`, restoring via `--share=network`) for discovered Flatpak apps.
+  - Injects `iptables` cgroup path (`-m cgroup --path ...`) and `systemctl [--user] set-property --runtime ... IPAddressDeny=any` constraints while skipping protected system units and slices (`init.scope`, `systemd-`, `dbus`, `NetworkManager`, `polkit`, `firewalld`, `session-*`, `user@*`, `user-*.slice`).
   - Applies UID owner blocks only for non-interactive dedicated service UIDs (`uid != os.getuid()`).
 - **Panic Lockdown Mode**: Runs `firewall-cmd --panic-on` / `--panic-off` to cut or restore all host network traffic immediately from the GUI header, system tray menu, or CLI (`--unpanic`).
-- **Rule Snapshots**: Exports all zone configurations to versioned JSON (`version: "3.0"`, `codename: "GEOS"`) and imports backups compatible with versions `1.0` through `3.0`.
+- **Rule Snapshots**: Exports all zone configurations to versioned JSON (`version: "3.4"`, `codename: "GEOS"`) and imports backups compatible with versions `1.0` through `3.4`.
 
 ### 2. Security Profiles & Geo/IDS Automation (`backend/profiles.py`, `data/default_config.json`)
 - **Clean Fresh Install**: Starts with **no active profile** (`active_profile: ""`) so existing system firewall rules are never overwritten until you explicitly activate a tier. Switching profiles backs up current rules automatically before applying a clean slate for that profile's target zone:
@@ -51,7 +54,7 @@
 - Inventories running system daemons, `firewalld` XML service definitions (`/usr/lib/firewalld/services`, `/etc/firewalld/services`), `systemd` units, listening sockets, Flatpak applications (with sandbox override inspection), and desktop `.desktop` entries so users can toggle access without writing manual `firewall-cmd` commands.
 
 ### 5. LineageGuard (`backend/lineage/`)
-- **Ancestry Reconstruction (`resolver.py`)**: Walks parent PIDs from `/proc/[pid]` up to PID `1`, checking `starttime` to stop on PID-reuse races, and builds a SHA-256 chain hash from executable paths and UIDs. Recognizes terminal emulators (such as `ptyxis`, `konsole`, `alacritty`, `kitty`, `wezterm-gui`, `foot`, `tilix`, `xterm`, `kgx`, `gnome-terminal-`, etc.), shells, dev tools, and browsers.
+- **Ancestry Reconstruction (`resolver.py`)**: Walks parent PIDs from `/proc/[pid]` up to PID `1`, checking `starttime` to stop on PID-reuse races, and builds a SHA-256 chain hash from executable paths and UIDs. Matches both `comm` and `exe_path` basenames to recognize terminal emulators (such as `ptyxis`, `konsole`, `alacritty`, `kitty`, `wezterm-gui`, `foot`, `tilix`, `xterm`, `kgx`, `gnome-console`, `ghostty`, `gnome-terminal-`, etc.), shells, dev tools, and browsers.
 - **Anomaly Detection (`policy.py` & `enforcer.py`)**: Evaluates non-loopback `ESTABLISHED` / `SYN_SENT` / `ACTIVE` sockets for the current user UID and flags:
   - `DEV_SUPPLY_CHAIN_ANOMALY` (e.g., `npm`, `node`, `pip`, `cargo`, `gem`, `composer` spawning `curl`, `wget`, `nc`, `python`, `ssh`, `bash`, etc.)
   - `BROWSER_ESCAPE_SPAWN` (browsers spawning shells or network tools)
@@ -63,7 +66,7 @@
 - **Unprivileged Async Listeners (`engine.py`)**: Runs `asyncio` TCP decoys bound to high unprivileged ports (`12000`–`12590`), optionally paired with `firewalld` port redirection via `HoneypotArbiter`:
   - **Static Decoys**: `SSH` (`22` → `12022`), `HTTP` (`80` → `12080`), `SMB` (`445` → `12445`), `Telnet` (`23` → `12023`), `MySQL` (`3306` → `12306`), `Redis` (`6379` → `12379`), and `Sticky TCP Tarpit` (`8888` → `12000`, trickling 1 byte every 8s).
   - **Liquid Protocol Fabric (`liquid.py`)**: Synthesizes handshakes and harvests credential probes on `FTP` (`21` → `12021`), `SMTP` (`25` → `12025`), `VNC` (`5900` → `12590`), and `RDP` (`3389` → `12389`).
-- **Collision Arbitration (`arbiter.py`)**: Verifies target external ports against `ServiceAppScanner`, `NetworkMonitor`, and `ss -Htlun` before configuring `firewalld` port forwards so real local daemons are never overridden.
+- **Collision Arbitration (`arbiter.py`)**: Verifies target external ports against `ServiceAppScanner`, `NetworkMonitor`, and protocol-specific `ss -Htln` / `ss -Huln` queries before configuring `firewalld` port forwards so real local daemons are never overridden.
 - **Anti-Reconnaissance (`morph.py`, `deflator.py`, `honeyfiles.py`)**:
   - `OSMorpher`: Returns intentionally contradictory banners across services in `polymorphic` mode, or emulates `fedora`, `windows_server`, `freebsd`, or `cisco`.
   - `ScannerDeflator`: Flags automated web fuzzers (`sqlmap`, `nikto`, `dirbuster`, `gobuster`, `nmap`, rapid request bursts, traversal/SQLi/XSS paths) and streams chunked `Content-Encoding: gzip` null-byte payloads.
@@ -87,7 +90,7 @@ The main window (`ui/app.py`, `ui/pages.py`) uses an adaptive `Adw.NavigationSpl
 9. **Settings** — Start minimized, panic confirmation toggle, XDG login autostart, minimize-to-tray on close, monitor refresh interval (`1s`, `2s`, `4s`), startup auto-scan toggle, `firewalld`/`nftables`/platform diagnostics, About/License dialogs, and reset to defaults.
 
 Desktop integration (`main.py`, `ui/tray.py`) also includes:
-- **System Tray Indicator**: Native `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` implementation showing active status (`• v3.0 GEOS`), desktop notifications, quick profile/status actions, and Panic toggle.
+- **System Tray Indicator**: Native `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` implementation showing active status (`• v3.4 GEOS`), desktop notifications, quick profile/status actions, and Panic toggle.
 - **Single-Instance IPC**: UNIX domain socket server (`$XDG_RUNTIME_DIR/vitorius-firewall.sock` or `/tmp/vitorius-firewall-$UID.sock`) that brings the existing window to focus on repeat launches.
 
 ---
@@ -101,7 +104,7 @@ Desktop integration (`main.py`, `ui/tray.py`) also includes:
 
 ### Install & Launch
 ```bash
-cd /home/Vitorius/Desktop/V_Firewall_3_0
+cd /home/Vitorius/Desktop/Vitorius/V_Firewall_3_5
 
 # Install application menu entry, desktop shortcut, and hicolor icons
 bash install.sh
@@ -110,7 +113,7 @@ bash install.sh
 # and /usr/share/polkit-1/actions/com.v.firewall.policy)
 bash install.sh --install-policy
 
-# Launch the GUI (writes launcher diagnostics to /tmp/v-firewall.log)
+# Launch the GUI (writes launcher diagnostics to $XDG_RUNTIME_DIR/v-firewall.log)
 ./run.sh
 ```
 
@@ -118,6 +121,8 @@ bash install.sh --install-policy
 ```bash
 python3 main.py --minimized    # Also accepts -m, --tray, --start-minimized
 python3 main.py --unpanic      # Also accepts --disable-panic (restores network traffic)
+python3 main.py --version      # Also accepts -v (prints V Firewall v3.4 (GEOS))
+python3 main.py --help         # Also accepts -h (prints CLI usage)
 ```
 
 ### Uninstall
@@ -134,18 +139,18 @@ bash uninstall.sh
 - Audit logs, rule backups & GeoIP `.zone` files: `~/.local/share/v-firewall/logs/`, `~/.local/share/v-firewall/backups/rules/`, `~/.local/share/v-firewall/geoip/`
 - Honeypot telemetry & canary vault: `~/.local/share/vitorius-firewall/honeypot/honeypot_events.jsonl`, `~/.local/share/vitorius-firewall/honeypot/canary_vault/`
 - Autostart entry (when enabled): `~/.config/autostart/v-firewall.desktop`
-- Launcher log: `/tmp/v-firewall.log`
+- Launcher log: `$XDG_RUNTIME_DIR/v-firewall.log` (or `~/.local/share/v-firewall/logs/launcher.log`)
 
 ### Repository Structure
 ```text
-V_Firewall_3_0/
+V_Firewall_3_5/
 ├── main.py                     # CLI entry point, single-instance wakeup, desktop sync, Adw init
-├── pyproject.toml              # Package metadata (v-firewall 3.0.0) and Python dependencies
+├── pyproject.toml              # Package metadata (v-firewall 3.4.0) and Python dependencies
 ├── install.sh / run.sh / uninstall.sh
 ├── policy/
 │   └── com.v.firewall.policy   # Polkit action definition for /usr/libexec/v-firewall-helper
 ├── data/
-│   ├── default_config.json     # Built-in security profiles & default settings (3.0 GEOS)
+│   ├── default_config.json     # Built-in security profiles & default settings (3.4 GEOS)
 │   └── icons/ & *.svg          # Normal and panic-mode SVG/PNG application icons
 ├── backend/
 │   ├── core.py                 # FirewallCore, nft/firewall-cmd/ss/cgroup/Flatpak orchestration

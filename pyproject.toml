@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "v-firewall"
-version = "3.0.0"
-description = "V Firewall 3.0 (GEOS) — GTK4/libadwaita Linux firewall suite with LineageGuard, Geo-blocking, IDS, and Deception Honeypot"
+version = "3.4.0"
+description = "V Firewall 3.4 (GEOS) — GTK4/libadwaita Linux firewall suite with LineageGuard, Geo-blocking, IDS, and Deception Honeypot"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

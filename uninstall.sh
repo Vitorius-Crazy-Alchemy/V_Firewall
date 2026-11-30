@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Uninstallation script for V Firewall on Fedora Linux
-# Version: 3.0 (GEOS)
+# Version: 3.4 (GEOS)
 # License: MIT
 
 set -e
@@ -10,10 +10,12 @@ ICONS_BASE="$HOME/.local/share/icons/hicolor"
 DESKTOP_DIR="$HOME/Desktop"
 AUTOSTART_DIR="$HOME/.config/autostart"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 echo "=== Uninstalling V Firewall ==="
 
 # 1. Kill running instances
-pkill -f "main.py" 2>/dev/null || true
+pkill -f "$SCRIPT_DIR/main.py" 2>/dev/null || true
 rm -f "$XDG_RUNTIME_DIR/v-firewall.sock" /tmp/v-firewall-*.sock "$XDG_RUNTIME_DIR/vitorius-firewall.sock" /tmp/vitorius-firewall-*.sock 2>/dev/null || true
 
 # 2. Remove desktop entries

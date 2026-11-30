@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installation script for V Firewall on Fedora Linux
-# Version: 3.0 (GEOS)
+# Version: 3.4 (GEOS)
 # License: MIT
 
 set -e
@@ -10,10 +10,10 @@ APPS_DIR="$HOME/.local/share/applications"
 ICONS_BASE="$HOME/.local/share/icons/hicolor"
 DESKTOP_DIR="$HOME/Desktop"
 
-echo "=== Installing V Firewall v3.0 (GEOS) ==="
+echo "=== Installing V Firewall v3.4 (GEOS) ==="
 
 # Terminate any running instances and clear stale sockets before upgrade
-pkill -f "main.py" 2>/dev/null || true
+pkill -f "$SCRIPT_DIR/main.py" 2>/dev/null || true
 rm -f "$XDG_RUNTIME_DIR/v-firewall.sock" /tmp/v-firewall-*.sock "$XDG_RUNTIME_DIR/vitorius-firewall.sock" /tmp/vitorius-firewall-*.sock 2>/dev/null || true
 
 mkdir -p "$APPS_DIR"
@@ -86,4 +86,4 @@ if [ "${1:-}" = "--install-policy" ]; then
     "
 fi
 
-echo "✓ V Firewall v3.0 (GEOS) installed successfully!"
+echo "✓ V Firewall v3.4 (GEOS) installed successfully!"

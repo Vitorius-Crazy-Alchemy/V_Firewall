@@ -4,7 +4,7 @@
 
 from ui.app import VitoriusFirewallApp
 
-__version__ = '3.0'
+__version__ = '3.4'
 __codename__ = 'GEOS'
 __author__ = 'Vitorius'
 __license__ = 'MIT'

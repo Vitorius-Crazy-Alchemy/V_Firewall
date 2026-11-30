@@ -10,6 +10,7 @@ gi.require_version('Adw', '1')
 
 from gi.repository import Gtk, Adw, Gio, GLib, Gdk, Pango
 import os
+import ipaddress
 import json
 import logging
 import threading
@@ -194,6 +195,10 @@ class DashboardPage(Gtk.ScrolledWindow):
             if resp == "block":
                 target = entry.get_text().strip()
                 if target:
+                    from backend.core import FirewallCore
+                    if not FirewallCore._parse_ip_family(target):
+                        self.win._show_toast(f"Invalid IP or CIDR: {target}")
+                        return
                     self.win._show_toast(f"Blocking {target}...")
                     def worker():
                         ok = self.app.core.block_ip(target)
@@ -203,7 +208,7 @@ class DashboardPage(Gtk.ScrolledWindow):
                                 self.win._show_toast(f"IP {target} blocked")
                                 self.refresh()
                             else:
-                                self.win._show_toast(f"Failed to block {target} (check validity)")
+                                self.win._show_toast(f"Failed to block {target} (cancelled or failed)")
                             return False
                         GLib.idle_add(done)
                     threading.Thread(target=worker, daemon=True, name="dash-block-ip").start()
@@ -230,10 +235,11 @@ class DashboardPage(Gtk.ScrolledWindow):
             self.btn_toggle_fw.set_tooltip_text("Lift panic lockdown and restore network traffic")
         elif summary.get('running'):
             if active_prof and active_prof != "⚠ None Selected":
-                self.banner_card.set_title(f"Corporate Protection Active — {active_prof} Mode")
+                self.banner_card.set_title(f"Corporate Protection Active — {GLib.markup_escape_text(active_prof)} Mode")
             else:
                 self.banner_card.set_title("Firewall Active — No Security Profile Selected")
-            self.banner_card.set_subtitle(f"Zone: {summary.get('default_zone')} • {summary.get('total_services')} services, {summary.get('total_ports')} ports open")
+            dz_safe = GLib.markup_escape_text(str(summary.get('default_zone', 'public')))
+            self.banner_card.set_subtitle(f"Zone: {dz_safe} • {summary.get('total_services')} services, {summary.get('total_ports')} ports open")
             self.status_icon.set_from_icon_name("security-high-symbolic")
             self.btn_toggle_fw.set_label("Reload")
             self.btn_toggle_fw.set_css_classes([])
@@ -289,8 +295,8 @@ class DashboardPage(Gtk.ScrolledWindow):
                 else:
                     # Create once
                     row = Adw.ActionRow()
-                    row.set_title(f"{name} ({ip_str})")
-                    row.set_subtitle(sub_text)
+                    row.set_title(GLib.markup_escape_text(f"{name} ({ip_str})"))
+                    row.set_subtitle(GLib.markup_escape_text(sub_text))
 
                     lbl_bw = Gtk.Label(label=bw_text)
                     lbl_bw.set_css_classes(["dim-label", "caption"])
@@ -330,7 +336,7 @@ class DashboardPage(Gtk.ScrolledWindow):
                     self.events_listbox.append(row)
 
     def update_scanner_summary(self, items):
-        if not items or not hasattr(self, 'services_row'):
+        if items is None or not hasattr(self, 'services_row'):
             return
         total = len(items)
         active = sum(1 for i in items if i.is_running)
@@ -599,6 +605,10 @@ class RulesPage(Gtk.ScrolledWindow):
                 sel = proto_combo.get_selected_item()
                 proto = sel.get_string() if sel else "tcp"
                 if port:
+                    from backend.core import FirewallCore
+                    if not FirewallCore._is_valid_port(port):
+                        self.win._show_toast(f"Invalid port or range: {port} (expected 1-65535)")
+                        return
                     def worker():
                         ok = self.app.core.add_port(zone, port, proto)
                         def done():
@@ -608,6 +618,7 @@ class RulesPage(Gtk.ScrolledWindow):
                                 self._load_zone_rules(zone)
                             else:
                                 self.win._show_toast("Failed to open port (cancelled or not allowed)")
+                            return False
                         GLib.idle_add(done)
                     threading.Thread(target=worker, daemon=True).start()
         dialog.connect("response", on_resp)
@@ -659,6 +670,10 @@ class RulesPage(Gtk.ScrolledWindow):
             if resp == "block":
                 ip = entry.get_text().strip()
                 if ip:
+                    from backend.core import FirewallCore
+                    if not FirewallCore._parse_ip_family(ip):
+                        self.win._show_toast(f"Invalid IP or CIDR: {ip}")
+                        return
                     def worker():
                         ok = self.app.core.block_ip(ip, zone)
                         def done():
@@ -668,6 +683,7 @@ class RulesPage(Gtk.ScrolledWindow):
                                 self._load_zone_rules(zone)
                             else:
                                 self.win._show_toast("Failed to block IP (cancelled or not allowed)")
+                            return False
                         GLib.idle_add(done)
                     threading.Thread(target=worker, daemon=True).start()
         dialog.connect("response", on_resp)
@@ -686,6 +702,9 @@ class RulesPage(Gtk.ScrolledWindow):
             if resp == "add":
                 rule = entry.get_text().strip()
                 if rule:
+                    if not rule.startswith('rule ') or any(c in rule for c in ('\n', '\r', '\x00')):
+                        self.win._show_toast("Rich rule must start with 'rule '")
+                        return
                     def worker():
                         ok = self.app.core.add_rich_rule(zone, rule)
                         def done():
@@ -695,6 +714,7 @@ class RulesPage(Gtk.ScrolledWindow):
                                 self._load_zone_rules(zone)
                             else:
                                 self.win._show_toast("Failed to apply rich rule (cancelled or not allowed)")
+                            return False
                         GLib.idle_add(done)
                     threading.Thread(target=worker, daemon=True).start()
         dialog.connect("response", on_resp)
@@ -800,8 +820,10 @@ class MonitorPage(Gtk.Box):
 
     def refresh(self):
         query = self.search_entry.get_text().strip().lower()
-        proto_sel = self.proto_filter.get_selected_item().get_string()
-        state_sel = self.state_filter.get_selected_item().get_string()
+        proto_item = self.proto_filter.get_selected_item()
+        state_item = self.state_filter.get_selected_item()
+        proto_sel = proto_item.get_string() if proto_item else "All Protocols"
+        state_sel = state_item.get_string() if state_item else "All States"
 
         # Read pre-computed background snapshot (0ms latency, zero syscalls)
         conns = self.app.monitor.get_cached_connections()
@@ -856,7 +878,17 @@ class MonitorPage(Gtk.Box):
             h_box.append(rem_lbl)
             h_box.append(st_lbl)
 
-            if c.remote_ip and c.remote_ip not in ("0.0.0.0", "::", "127.0.0.1", "::1"):
+            can_block = False
+            if c.remote_ip and c.remote_ip not in ("0.0.0.0", "::", "127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                try:
+                    addr = ipaddress.ip_address(c.remote_ip)
+                    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+                        addr = addr.ipv4_mapped
+                    can_block = not (addr.is_loopback or addr.is_unspecified)
+                except ValueError:
+                    can_block = False
+
+            if can_block:
                 btn_block = Gtk.Button(label="Block")
                 btn_block.set_css_classes(["destructive-action"])
                 btn_block.connect("clicked", lambda b, rip=c.remote_ip: self._quick_block(rip))
@@ -1153,13 +1185,14 @@ class AppsPage(Gtk.ScrolledWindow):
                     self.refresh()
                 else:
                     # Roll back switch state without re-triggering
-                    if switch is not None:
+                    if switch is not None and switch.get_parent() is not None:
                         self._refreshing = True
                         try:
                             switch.set_active(item.is_enabled)
                         finally:
                             self._refreshing = False
                     self.win._show_toast(f"'{item.name}': Authorization cancelled or failed")
+                return False
             GLib.idle_add(done)
 
         threading.Thread(target=worker, daemon=True, name=f"toggle-{item.id}").start()
@@ -1168,6 +1201,8 @@ class AppsPage(Gtk.ScrolledWindow):
     def _remove_custom_app(self, item):
         self.app.profiles.remove_custom_app(item.name)
         self._scanned_items = [i for i in self._scanned_items if i.id != item.id]
+        if hasattr(self.win, 'scanner') and hasattr(self.win.scanner, 'remove_cached_item'):
+            self.win.scanner.remove_cached_item(item.id)
         if not item.is_enabled:
             self._toggle_item(item, None, True)
         self.refresh()
@@ -1420,7 +1455,7 @@ class HoneypotPage(Gtk.ScrolledWindow):
         return False
 
     def _on_morph_changed(self, dropdown, param):
-        if not self.engine:
+        if getattr(self, '_refreshing', False) or not self.engine:
             return
         idx = dropdown.get_selected()
         modes = ['polymorphic', 'fedora', 'windows_server', 'freebsd', 'cisco']
@@ -1442,12 +1477,25 @@ class HoneypotPage(Gtk.ScrolledWindow):
         self.card_banned['label'].set_text(str(status.get('banned_hosts_count', 0)))
 
         is_running = status.get('running', False)
-        if self.sw_master.get_active() != is_running:
-            self._refreshing = True
-            try:
+        modes = ['polymorphic', 'fedora', 'windows_server', 'freebsd', 'cisco']
+        cur_mode = status.get('morph_mode', 'polymorphic')
+        self._refreshing = True
+        try:
+            if self.sw_master.get_active() != is_running:
                 self.sw_master.set_active(is_running)
-            finally:
-                self._refreshing = False
+            defl_en = bool(status.get('deflator_enabled', True))
+            if self.sw_deflator.get_active() != defl_en:
+                self.sw_deflator.set_active(defl_en)
+            if cur_mode in modes:
+                m_idx = modes.index(cur_mode)
+                if self.combo_morph.get_selected() != m_idx:
+                    self.combo_morph.set_selected(m_idx)
+            for k, sw in self._decoy_switches.items():
+                want = self.engine.is_decoy_enabled(k)
+                if sw.get_active() != want:
+                    sw.set_active(want)
+        finally:
+            self._refreshing = False
         self.status_icon.set_from_icon_name("security-high-symbolic" if is_running else "security-low-symbolic")
 
         # Refresh Staged Canary Files
@@ -1493,7 +1541,8 @@ class HoneypotPage(Gtk.ScrolledWindow):
                     title=f"[{GLib.markup_escape_text(t_str)}] {GLib.markup_escape_text(ip)} → {GLib.markup_escape_text(decoy)}",
                     subtitle=f"{GLib.markup_escape_text(details)} (Score: {score})"
                 )
-                img = Gtk.Image.new_from_icon_name("security-low-symbolic" if score < 75 else "dialog-error-symbolic")
+                threshold = getattr(self.engine.quarantine, 'ban_threshold', 75)
+                img = Gtk.Image.new_from_icon_name("security-low-symbolic" if score < threshold else "dialog-error-symbolic")
                 row.add_prefix(img)
 
                 btn_ban = Gtk.Button(label="Ban Host")
@@ -1643,7 +1692,7 @@ class LineagePage(Gtk.ScrolledWindow):
         self.combo_lease.set_valign(Gtk.Align.CENTER)
         saved_preset = self.app.profiles.get_setting("lineage_lease_preset", 1)
         self.combo_lease.set_selected(saved_preset if 0 <= saved_preset <= 3 else 1)
-        self.combo_lease.connect("notify::selected-item", lambda d, p: self.app.profiles.update_settings({"lineage_lease_preset": int(d.get_selected())}))
+        self.combo_lease.connect("notify::selected-item", lambda d, p: self._on_lease_preset_changed(d))
         row_lease_preset.add_suffix(self.combo_lease)
         dev_group.add(row_lease_preset)
 
@@ -1698,6 +1747,8 @@ class LineagePage(Gtk.ScrolledWindow):
         self.refresh()
 
     def _toggle_lineage_guard(self, state):
+        if getattr(self, '_refreshing', False):
+            return False
         self.app.profiles.update_settings({"lineage_guard_enabled": state})
         if getattr(self.app, 'lineage_enforcer', None):
             self.app.lineage_enforcer.enabled = state
@@ -1705,10 +1756,17 @@ class LineagePage(Gtk.ScrolledWindow):
         return False
 
     def _toggle_freeze_guard(self, state):
+        if getattr(self, '_refreshing', False):
+            return False
         self.app.profiles.update_settings({"lineage_freeze_enabled": state})
         if getattr(self.app, 'lineage_enforcer', None):
             self.app.lineage_enforcer.freeze_enabled = state
         return False
+
+    def _on_lease_preset_changed(self, dropdown):
+        if getattr(self, '_refreshing', False):
+            return
+        self.app.profiles.update_settings({"lineage_lease_preset": int(dropdown.get_selected())})
 
     def _inspect_current_shell(self):
         while True:
@@ -1747,6 +1805,20 @@ class LineagePage(Gtk.ScrolledWindow):
             self.lineage_tree_listbox.append(row)
 
     def refresh(self):
+        self._refreshing = True
+        try:
+            lg_en = self.app.profiles.get_setting("lineage_guard_enabled", True)
+            lf_en = self.app.profiles.get_setting("lineage_freeze_enabled", True)
+            lp_idx = self.app.profiles.get_setting("lineage_lease_preset", 1)
+            if self.sw_lineage.get_active() != lg_en:
+                self.sw_lineage.set_active(lg_en)
+            if self.sw_freeze.get_active() != lf_en:
+                self.sw_freeze.set_active(lf_en)
+            if 0 <= lp_idx <= 3 and self.combo_lease.get_selected() != lp_idx:
+                self.combo_lease.set_selected(lp_idx)
+        finally:
+            self._refreshing = False
+
         # Refresh Active Leases
         while True:
             row = self.leases_listbox.get_row_at_index(0)
@@ -1856,12 +1928,14 @@ class LineagePage(Gtk.ScrolledWindow):
     def _resume_frozen(self, pgid: int):
         freezer = getattr(self.app, 'process_freezer', None)
         if freezer and freezer.resume_process_group(pgid):
+            self.app.fw_logger.log_event("config_changed", "info", f"Resumed frozen process group PGID {pgid}")
             self.win._show_toast(f"Resumed process group {pgid}")
             self.refresh()
 
     def _kill_frozen(self, pgid: int):
         freezer = getattr(self.app, 'process_freezer', None)
         if freezer and freezer.terminate_process_group(pgid):
+            self.app.fw_logger.log_event("connection_alert", "warning", f"Terminated frozen process group PGID {pgid}")
             self.win._show_toast(f"Terminated process group {pgid}")
             self.refresh()
 
@@ -2018,8 +2092,12 @@ class ProfilesPage(Gtk.ScrolledWindow):
                     self.win._show_toast(f"Profile '{name}' activated successfully")
                     self.refresh()
                     self.win._update_status()
+                    if getattr(self.app, 'tray', None):
+                        self.app.tray.update_status(profile_name=name, is_panic=self.app.core.get_panic_mode())
+                    self.win.trigger_service_scan(silent=True)
                 else:
                     self.win._show_toast(f"Profile change: {msg}")
+                return False
             GLib.idle_add(done)
 
         threading.Thread(target=worker, daemon=True, name=f"apply-profile-{name}").start()
@@ -2062,8 +2140,15 @@ class ProfilesPage(Gtk.ScrolledWindow):
                             self.win._show_toast("Firewall configuration restored")
                             self.refresh()
                             self.win._update_status()
+                            if getattr(self.app, 'tray', None):
+                                self.app.tray.update_status(
+                                    profile_name=self.app.profiles.get_active_profile(),
+                                    is_panic=self.app.core.get_panic_mode(),
+                                )
+                            self.win.trigger_service_scan(silent=True)
                         else:
                             self.win._show_toast(f"Restore: {msg}")
+                        return False
                     GLib.idle_add(done)
 
                 threading.Thread(target=worker, daemon=True).start()
@@ -2089,7 +2174,8 @@ class LogsPage(Gtk.Box):
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.search_logs = Gtk.SearchEntry(placeholder_text="Search audit log entries...")
         self.search_logs.set_hexpand(True)
-        self.search_logs.connect("search-changed", lambda e: self.refresh())
+        self._logs_search_timeout = None
+        self.search_logs.connect("search-changed", self._on_log_search_changed)
         bar.append(self.search_logs)
 
         self.sev_filter = Gtk.DropDown.new_from_strings(["All Severities", "info", "warning", "alert", "critical"])
@@ -2121,12 +2207,23 @@ class LogsPage(Gtk.Box):
 
         self.refresh()
 
+    def _on_log_search_changed(self, entry):
+        if getattr(self, '_logs_search_timeout', None):
+            GLib.source_remove(self._logs_search_timeout)
+        self._logs_search_timeout = GLib.timeout_add(200, self._do_log_search_refresh)
+
+    def _do_log_search_refresh(self):
+        self._logs_search_timeout = None
+        self.refresh()
+        return False
+
     def refresh(self):
         while (row := self.list_events.get_first_child()) is not None:
             self.list_events.remove(row)
 
         query = self.search_logs.get_text().strip()
-        sev_str = self.sev_filter.get_selected_item().get_string()
+        sev_item = self.sev_filter.get_selected_item()
+        sev_str = sev_item.get_string() if sev_item else "All Severities"
         sev = None if sev_str == "All Severities" else sev_str
 
         events = self.app.fw_logger.get_events(count=200, severity=sev, search=query)
@@ -2308,9 +2405,9 @@ class SettingsPage(Gtk.ScrolledWindow):
         grp_diag = Adw.PreferencesGroup(title="Security Backend Diagnostics")
         
         row_fw = Adw.ActionRow(title="Firewalld Daemon", subtitle="Backend packet filtering service")
-        lbl_fw_st = Gtk.Label(label=self.app.core.get_state())
-        lbl_fw_st.set_css_classes(["status-good" if self.app.core.is_running() else "status-bad"])
-        row_fw.add_suffix(lbl_fw_st)
+        self.lbl_fw_st = Gtk.Label(label=self.app.core.get_state())
+        self.lbl_fw_st.set_css_classes(["status-good" if self.app.core.is_running() else "status-bad"])
+        row_fw.add_suffix(self.lbl_fw_st)
         grp_diag.add(row_fw)
 
         row_nft = Adw.ActionRow(title="nftables Kernel Subsystem", subtitle="Low-level packet classification and NAT")
@@ -2322,7 +2419,7 @@ class SettingsPage(Gtk.ScrolledWindow):
 
         # Host Platform Detection (Fedora Linux)
         fedora_name, fedora_badge, fedora_css = self._get_host_platform_info()
-        row_host = Adw.ActionRow(title="Host Platform", subtitle=fedora_name)
+        row_host = Adw.ActionRow(title="Host Platform", subtitle=GLib.markup_escape_text(fedora_name))
         lbl_host = Gtk.Label(label=fedora_badge)
         lbl_host.set_css_classes([fedora_css])
         row_host.add_suffix(lbl_host)
@@ -2516,6 +2613,7 @@ class SettingsPage(Gtk.ScrolledWindow):
             "start_minimized": False,
             "panic_mode_confirm": True,
             "autostart": False,
+            "auto_start": False,
             "close_to_tray": True,
             "monitor_refresh_ms": 2000,
             "auto_scan_on_startup": True,
@@ -2550,7 +2648,10 @@ class SettingsPage(Gtk.ScrolledWindow):
             rate_val = self.app.profiles.get_setting("monitor_refresh_ms", 2000)
             rate_idx = 0 if rate_val == 1000 else (2 if rate_val == 4000 else 1)
             self.combo_rate.set_selected(rate_idx)
-            # Update version dynamically on refresh
+            # Update firewalld status and version dynamically on refresh
+            if hasattr(self, 'lbl_fw_st') and self.lbl_fw_st:
+                self.lbl_fw_st.set_label(self.app.core.get_state())
+                self.lbl_fw_st.set_css_classes(["status-good" if self.app.core.is_running() else "status-bad"])
             cfg_version = self._read_version_from_config()
             cfg_codename = self._read_codename_from_config()
             if hasattr(self, 'lbl_version_badge') and self.lbl_version_badge:

@@ -156,7 +156,7 @@ class DBusMenuManager:
         return [
             (1, {"label": "Open V Firewall", "icon-name": "v-firewall", "enabled": True}),
             (2, {"type": "separator"}),
-            (3, {"label": f"Status: {'CRITICAL (Cut)' if is_panic else 'Protected'} ({profile}) • v3.0 GEOS", "enabled": False}),
+            (3, {"label": f"Status: {'CRITICAL (Cut)' if is_panic else 'Protected'} ({profile}) • v3.4 GEOS", "enabled": False}),
             (4, {"label": panic_label, "toggle-type": "checkmark", "toggle-state": 1 if is_panic else 0, "enabled": True}),
             (5, {"label": "Reload Rules", "enabled": True}),
             (6, {"type": "separator"}),
@@ -167,7 +167,9 @@ class DBusMenuManager:
             (11, {"label": "Quit V Firewall", "icon-name": "application-exit", "enabled": True}),
         ]
 
-    def get_layout(self):
+    def get_layout(self, parent_id: int = 0):
+        if parent_id != 0:
+            return GLib.Variant('(u(ia{sv}av))', (self.revision, (parent_id, {}, [])))
         items = self.get_items()
         child_nodes = []
         for item_id, props in items:
@@ -180,7 +182,7 @@ class DBusMenuManager:
                 elif isinstance(v, int):
                     var_props[k] = GLib.Variant('i', v)
             child_nodes.append(GLib.Variant('(ia{sv}av)', (item_id, var_props, [])))
-        root = (0, {}, child_nodes)
+        root = (0, {"children-display": GLib.Variant('s', 'submenu')}, child_nodes)
         return GLib.Variant('(u(ia{sv}av))', (self.revision, root))
 
     def get_group_properties(self, ids, property_names):
@@ -228,6 +230,7 @@ class SystemTrayIndicator:
         self.is_panic = app.core.get_panic_mode() if hasattr(app.core, 'get_panic_mode') else False
         self.menu_manager = DBusMenuManager(self)
         self._watchers = []
+        self._reg_ids = []
         self._normal_pixmaps = []
         self._panic_pixmaps = []
 
@@ -286,22 +289,26 @@ class SystemTrayIndicator:
         self.menu_interface = menu_node.interfaces[0]
 
         # Register StatusNotifierItem
-        self.connection.register_object(
+        sni_id = self.connection.register_object(
             "/StatusNotifierItem",
             self.sni_interface,
             self._on_sni_method_call,
             self._on_sni_get_property,
             None
         )
+        if sni_id:
+            self._reg_ids.append(sni_id)
 
         # Register DBusMenu
-        self.connection.register_object(
+        menu_id = self.connection.register_object(
             "/MenuBar",
             self.menu_interface,
             self._on_menu_method_call,
             self._on_menu_get_property,
             None
         )
+        if menu_id:
+            self._reg_ids.append(menu_id)
         logger.info("Exported /StatusNotifierItem and /MenuBar on Session D-Bus")
 
     def _register_with_watchers(self):
@@ -384,7 +391,7 @@ class SystemTrayIndicator:
             'AttentionIconName': GLib.Variant('s', 'dialog-warning'),
             'AttentionIconPixmap': GLib.Variant('a(iiay)', self._panic_pixmaps),
             'AttentionMovieName': GLib.Variant('s', ''),
-            'ToolTip': GLib.Variant('(sa(iiay)ss)', (icon_name, [], 'V Firewall v3.0 (GEOS)', desc)),
+            'ToolTip': GLib.Variant('(sa(iiay)ss)', (icon_name, [], 'V Firewall v3.4 (GEOS)', desc)),
             'ItemIsMenu': GLib.Variant('b', False),
             'Menu': GLib.Variant('o', '/MenuBar'),
         }
@@ -395,7 +402,14 @@ class SystemTrayIndicator:
 
     def _on_menu_method_call(self, connection, sender, object_path, interface_name, method_name, parameters, invocation):
         if method_name == 'GetLayout':
-            invocation.return_value(self.menu_manager.get_layout())
+            parent_id = 0
+            try:
+                unpacked = parameters.unpack()
+                if unpacked:
+                    parent_id = int(unpacked[0])
+            except Exception:
+                pass
+            invocation.return_value(self.menu_manager.get_layout(parent_id))
         elif method_name == 'GetGroupProperties':
             ids, prop_names = parameters.unpack()
             invocation.return_value(self.menu_manager.get_group_properties(ids, prop_names))
@@ -403,7 +417,12 @@ class SystemTrayIndicator:
             item_id, prop_name = parameters.unpack()
             invocation.return_value(self.menu_manager.get_property(item_id, prop_name))
         elif method_name == 'AboutToShow':
-            invocation.return_value(GLib.Variant('(b)', (False,)))
+            prof = self.app.profiles.get_active_profile() or "No Profile"
+            panic = self.app.core.get_panic_mode() if hasattr(self.app.core, 'get_panic_mode') else self.is_panic
+            need_update = (prof != self.active_profile) or (panic != self.is_panic)
+            if need_update:
+                self.update_status(profile_name=prof, is_panic=panic)
+            invocation.return_value(GLib.Variant('(b)', (need_update,)))
         elif method_name == 'Event':
             item_id, event_id, data, timestamp = parameters.unpack()
             if event_id == 'clicked':
@@ -447,8 +466,10 @@ class SystemTrayIndicator:
             return False
 
         if win.is_visible() and win.is_active():
+            self.app.hold_app()
             win.set_visible(False)
         else:
+            self.app.release_app()
             win.set_visible(True)
             win.present()
         return False
@@ -483,7 +504,7 @@ class SystemTrayIndicator:
     def _toggle_panic_from_tray(self):
         def _worker():
             core = self.app.core
-            new_state = not core.get_panic_mode()
+            new_state = not core.get_panic_mode(force_refresh=True)
             ok = core.set_panic_mode(new_state)
             def _done():
                 if ok:
@@ -511,6 +532,7 @@ class SystemTrayIndicator:
                     action_name = "Panic mode" if new_state else "Restore traffic"
                     if self.app.win:
                         self.app.win._show_toast(f'{action_name}: Authorization cancelled or failed')
+                return False
             GLib.idle_add(_done)
         import threading
         threading.Thread(target=_worker, daemon=True).start()
@@ -523,6 +545,10 @@ class SystemTrayIndicator:
                     self.app.fw_logger.log_event('firewall_reloaded', 'info', 'Firewall reloaded from System Tray')
                     if self.app.win:
                         self.app.win._show_toast("Firewall rules reloaded")
+                        self.app.win._update_status()
+                        page = self.app.win._pages.get(self.app.win._stack.get_visible_child_name())
+                        if page and hasattr(page, 'refresh'):
+                            page.refresh()
                 else:
                     if self.app.win:
                         self.app.win._show_toast("Reload: Authorization cancelled or failed")
@@ -600,3 +626,19 @@ class SystemTrayIndicator:
                 )
             except Exception as e:
                 logger.debug(f"Error emitting tray updates: {e}")
+
+    def destroy(self):
+        """Cleanly unwatch D-Bus watchers and unregister objects on shutdown."""
+        for watch_id in self._watchers:
+            try:
+                Gio.bus_unwatch_name(watch_id)
+            except Exception:
+                pass
+        self._watchers.clear()
+        if self.connection:
+            for reg_id in self._reg_ids:
+                try:
+                    self.connection.unregister_object(reg_id)
+                except Exception:
+                    pass
+        self._reg_ids.clear()
