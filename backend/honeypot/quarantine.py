@@ -8,6 +8,7 @@ import ipaddress
 import os
 import subprocess
 import threading
+import time
 import logging
 from collections import defaultdict
 from typing import Callable, Optional
@@ -27,6 +28,7 @@ class QuarantineEngine:
         ban_threshold: int = 75,
         auto_ban_enabled: bool = True,
         async_ban: bool = False,
+        ban_duration_hours: float = 24.0,
     ):
         self.core = firewall_core
         self.fw_logger = fw_logger
@@ -35,10 +37,13 @@ class QuarantineEngine:
         self.ban_threshold = ban_threshold
         self.auto_ban_enabled = auto_ban_enabled
         self.async_ban = async_ban
+        self.ban_duration_hours = max(0.0, float(ban_duration_hours))
+        self.ids_ledger = None
 
         self._lock = threading.RLock()
         self.ip_scores: dict[str, int] = defaultdict(int)
         self.banned_ips: set[str] = set()
+        self.ban_timestamps: dict[str, float] = {}
         self._isolating_ips: set[str] = set()
         self.whitelist: set[str] = {'127.0.0.1', '::1'}
         self._load_network_whitelist()
@@ -129,6 +134,8 @@ class QuarantineEngine:
                 'credential_attempt': 25,
                 'exploit_url_probe': 40,
                 'canary_download': 50,
+                'photonic_phase_probe': 25,
+                'photonic_alien_wavelength': 50,
             }.get(event_type, 15)
 
             self.ip_scores[norm_ip] += score_increment
@@ -152,6 +159,24 @@ class QuarantineEngine:
             threat_score=current_score,
             payload=payload
         )
+
+        if self.ids_ledger is not None:
+            try:
+                proto = str((payload or {}).get('protocol', 'TCP'))
+                self.ids_ledger.ingest_external(
+                    layer='photonic' if str(event_type).startswith('photonic_') else 'honeypot',
+                    classification=event_type or 'decoy_probe',
+                    severity='critical' if current_score >= self.ban_threshold else 'warning',
+                    src_ip=norm_ip,
+                    src_port=int(source_port or 0),
+                    dst_port=int(target_port or 0),
+                    protocol=proto,
+                    details=f"[{decoy_name}] {details}",
+                    threat_score=min(100, int(current_score)),
+                    rule_marker=f"HONEYPOT:{decoy_name}",
+                )
+            except Exception as e:
+                logger.debug(f"IDS ledger ingest error (quarantine): {e}")
 
         if self.fw_logger:
             self.fw_logger.log_event(
@@ -203,6 +228,7 @@ class QuarantineEngine:
         if success:
             with self._lock:
                 self.banned_ips.add(norm_ip)
+                self.ban_timestamps[norm_ip] = time.time()
             logger.warning(f"Host {norm_ip} isolated via FirewallCore.block_ip(). Reason: {reason}")
             if self.fw_logger:
                 self.fw_logger.log_event(
@@ -221,9 +247,33 @@ class QuarantineEngine:
         ok = self.core.unblock_ip(norm_ip)
         with self._lock:
             self.banned_ips.discard(norm_ip)
+            self.ban_timestamps.pop(norm_ip, None)
             self._isolating_ips.discard(norm_ip)
             self.ip_scores.pop(norm_ip, None)
         return ok
+
+    def reap_expired_bans(self, now: Optional[float] = None) -> list[str]:
+        """Release any quarantined IPs whose configured ban TTL has elapsed."""
+        if self.ban_duration_hours <= 0:
+            return []
+        cur = now if now is not None else time.time()
+        ttl_sec = self.ban_duration_hours * 3600.0
+        with self._lock:
+            expired = [
+                ip for ip, ts in list(self.ban_timestamps.items())
+                if (cur - ts) >= ttl_sec
+            ]
+        released = []
+        for ip in expired:
+            if self.release_host(ip):
+                released.append(ip)
+                if self.fw_logger:
+                    self.fw_logger.log_event(
+                        event_type='ip_unblocked',
+                        severity='info',
+                        details=f"Quarantine TTL ({self.ban_duration_hours:g}h) expired — released {ip}",
+                    )
+        return released
 
     def get_banned_hosts(self) -> list[str]:
         with self._lock:

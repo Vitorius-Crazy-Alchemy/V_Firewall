@@ -31,6 +31,7 @@ class EphemeralLease:
     summary: str
     rule_spec: str
     zone: str
+    direction: str = 'outbound'
 
     @property
     def is_process_lifetime(self) -> bool:
@@ -62,6 +63,7 @@ class EphemeralLease:
             'remaining_formatted': rem_fmt,
             'summary': self.summary,
             'zone': self.zone,
+            'direction': self.direction,
         }
 
 
@@ -75,10 +77,17 @@ class EphemeralLeaseManager:
         'option_4_proc': 0,        # Option 4: Process Lifetime
     }
 
-    def __init__(self, firewall_core, fw_logger=None, notify_callback: Optional[Callable[[str], None]] = None):
+    def __init__(
+        self,
+        firewall_core,
+        fw_logger=None,
+        notify_callback: Optional[Callable[[str], None]] = None,
+        on_reap_callback: Optional[Callable[[str, int], None]] = None,
+    ):
         self.core = firewall_core
         self.fw_logger = fw_logger
         self.notify = notify_callback
+        self.on_reap = on_reap_callback
         self._lock = threading.RLock()
         self.active_leases: dict[str, EphemeralLease] = {}
 
@@ -91,7 +100,8 @@ class EphemeralLeaseManager:
         pgid: int = 0,
         duration_minutes: int = 15,  # Option 2 Default: 15 minutes
         summary: str = "",
-        zone: Optional[str] = None
+        zone: Optional[str] = None,
+        direction: str = 'outbound',
     ) -> EphemeralLease:
         """
         Grants a temporary network authorization.
@@ -130,7 +140,9 @@ class EphemeralLeaseManager:
             expires_at = now + duration_sec
 
         # Construct runtime rich rule (permanent=False so it leaves no footprint on reboot)
-        rule = f'rule family="{family}" destination address="{target_ip}" port port="{port_num}" protocol="{protocol}" accept'
+        dir_clean = 'inbound' if str(direction).lower() == 'inbound' else 'outbound'
+        addr_attr = 'source' if dir_clean == 'inbound' else 'destination'
+        rule = f'rule family="{family}" {addr_attr} address="{target_ip}" port port="{port_num}" protocol="{protocol}" accept'
         if self.core and getattr(self.core, 'is_running', lambda: False)():
             try:
                 self.core.add_rich_rule(target_zone, rule, permanent=False)
@@ -149,7 +161,8 @@ class EphemeralLeaseManager:
             expires_at=expires_at,
             summary=summary or f"{target_ip}:{target_port}",
             rule_spec=rule,
-            zone=target_zone
+            zone=target_zone,
+            direction=dir_clean,
         )
 
         with self._lock:
@@ -184,13 +197,20 @@ class EphemeralLeaseManager:
                 pass
 
         # Sever lingering sockets immediately
+        port_expr = f'sport = :{lease.target_port}' if lease.direction == 'inbound' else f'dport = :{lease.target_port}'
         try:
             subprocess.run(
-                ['ss', '-K', 'dst', lease.target_ip, f'dport = :{lease.target_port}'],
+                ['ss', '-K', 'dst', lease.target_ip, port_expr],
                 capture_output=True, timeout=2.0
             )
         except Exception:
             pass
+
+        if self.on_reap:
+            try:
+                self.on_reap(lease.target_ip, lease.target_port)
+            except Exception:
+                pass
 
         logger.info(f"Ephemeral Lease [{lease_id}] reaped and sockets severed for {lease.target_ip}:{lease.target_port}")
         return True

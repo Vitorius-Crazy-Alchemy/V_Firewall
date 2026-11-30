@@ -7,8 +7,8 @@ from backend.monitor import NetworkMonitor
 from backend.profiles import ProfileManager, FirewallLogger
 from backend.scanner import ServiceAppScanner, ScannedItem
 
-__version__ = '3.4'
-__codename__ = 'GEOS'
+__version__ = '4.0'
+__codename__ = 'Gibson'
 __author__ = 'Vitorius'
 __license__ = 'MIT'
 __all__ = [

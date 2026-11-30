@@ -11,12 +11,22 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 _ZONE_RE = re.compile(r'^[A-Za-z0-9_.-]{1,64}$')
 _SVC_RE = re.compile(r'^[A-Za-z0-9_.-]{1,64}$')
 _PORT_RE = re.compile(r'^\d{1,5}(?:-\d{1,5})?$')
 _PROTO_SET = {'tcp', 'udp', 'sctp', 'dccp'}
 _IPSET_RE = re.compile(r'^vfw_geo_[A-Z]{2}$')
+_PHOTON_TABLE_RE = re.compile(r'^vfw_photon_[a-z0-9_]{1,32}$')
+_IFACE_RE = re.compile(r'^[A-Za-z0-9_.-]{1,15}$')
+_FORBIDDEN_NFT_CHARS = set('`$\x00\\')
+_ALLOWED_NFT_TOP_PREFIXES = (
+    'add table inet ',
+    'delete table inet ',
+    'flush table inet ',
+    'table inet ',
+)
 
 
 def _validate_ip(val: str) -> str:
@@ -153,10 +163,111 @@ def build_argv_for_op(op: dict) -> list[tuple[list[str], bool]]:
             if not fpath.endswith('.txt') or not os.path.isfile(fpath):
                 raise ValueError('Invalid ipset entry file')
             cmds.append((['firewall-cmd', '--permanent', f'--ipset={ipset}', f'--add-entries-from-file={fpath}'], True))
+    elif action in ('add_forward_port', 'remove_forward_port'):
+        zone = op['zone']
+        proto = str(op.get('protocol', 'tcp')).strip().lower()
+        port = _validate_port(str(op['port']))
+        to_port = _validate_port(str(op['to_port']))
+        to_addr = str(op.get('to_addr', '')).strip()
+        if not _ZONE_RE.fullmatch(zone) or proto not in _PROTO_SET:
+            raise ValueError('Invalid zone or protocol for forward port')
+        fwd = f'port={port}:proto={proto}:toport={to_port}'
+        if to_addr:
+            fwd += f':toaddr={_validate_ip(to_addr)}'
+        flag = '--add-forward-port' if action == 'add_forward_port' else '--remove-forward-port'
+        be = (action == 'remove_forward_port')
+        cmds.append((['firewall-cmd', f'--zone={zone}', f'{flag}={fwd}'], be))
+        if op.get('permanent', True):
+            cmds.append((['firewall-cmd', '--permanent', f'--zone={zone}', f'{flag}={fwd}'], be))
+    elif action == 'nft_delete_photon':
+        table = str(op.get('table', '')).strip()
+        if not _PHOTON_TABLE_RE.fullmatch(table):
+            raise ValueError(f'Invalid photon table name: {table}')
+        cmds.append((['nft', 'delete', 'table', 'inet', table], True))
+    elif action == 'tc_apply_attenuation':
+        iface = str(op.get('iface', '')).strip()
+        if not _IFACE_RE.fullmatch(iface):
+            raise ValueError(f'Invalid interface name: {iface}')
+        delay_ms = int(op.get('delay_ms', 80))
+        loss_pct = float(op.get('loss_pct', 0.0))
+        rate_kbps = int(op.get('rate_kbps', 0))
+        if not (0 <= delay_ms <= 5000) or not (0.0 <= loss_pct <= 99.0) or not (0 <= rate_kbps <= 10_000_000):
+            raise ValueError('Invalid tc attenuation parameters')
+        cmds.append((['tc', 'qdisc', 'del', 'dev', iface, 'root'], True))
+        if rate_kbps > 0:
+            cmds.append((['tc', 'qdisc', 'replace', 'dev', iface, 'root', 'tbf',
+                          'rate', f'{rate_kbps}kbit', 'burst', '32kbit', 'latency', '400ms'], False))
+        elif delay_ms > 0 or loss_pct > 0:
+            netem_argv = ['tc', 'qdisc', 'replace', 'dev', iface, 'root', 'netem']
+            if delay_ms > 0:
+                netem_argv.extend(['delay', f'{delay_ms}ms'])
+            if loss_pct > 0:
+                netem_argv.extend(['loss', f'{loss_pct:.1f}%'])
+            cmds.append((netem_argv, False))
+    elif action == 'tc_clear':
+        iface = str(op.get('iface', '')).strip()
+        if not _IFACE_RE.fullmatch(iface):
+            raise ValueError(f'Invalid interface name: {iface}')
+        cmds.append((['tc', 'qdisc', 'del', 'dev', iface, 'root'], True))
     else:
         raise ValueError(f'Unsupported action: {action}')
 
     return cmds
+
+
+def _validate_photon_nft_script(table: str, script: str) -> str:
+    """Validate that an nft script operates exclusively within `inet vfw_photon_*`."""
+    if not _PHOTON_TABLE_RE.fullmatch(table):
+        raise ValueError(f'Invalid photon table name: {table}')
+    if not isinstance(script, str) or not script.strip() or len(script) > 65536:
+        raise ValueError('Invalid photon nft script payload')
+    if any(ch in _FORBIDDEN_NFT_CHARS for ch in script):
+        raise ValueError('Forbidden character in nft script')
+
+    depth = 0
+    saw_table_def = False
+    _CHAIN_OPEN_RE = re.compile(r'^chain\s+[A-Za-z0-9_]{1,48}\s*\{$')
+    for raw_line in script.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#'):
+            continue
+        low = line.lower()
+        if low.startswith(('include ', 'define ', 'redefine ', 'undefine ', 'flush ruleset')):
+            raise ValueError(f'Disallowed nft directive: {line}')
+        if depth == 0:
+            if ';' in line:
+                raise ValueError(f'Disallowed semicolon in top-level nft statement: {line}')
+            if not any(line.startswith(p) for p in _ALLOWED_NFT_TOP_PREFIXES):
+                raise ValueError(f'Disallowed top-level nft statement: {line}')
+            if f'inet {table}' not in line:
+                raise ValueError(f'nft statement must target inet {table}')
+            if line == f'table inet {table} {{':
+                saw_table_def = True
+                depth = 1
+                continue
+            if '{' in line or '}' in line:
+                raise ValueError(f'Unexpected brace in top-level nft statement: {line}')
+            continue
+
+        # Inside table/chain blocks
+        if line == '}':
+            depth -= 1
+            if depth < 0:
+                raise ValueError('Unbalanced braces in nft script')
+            continue
+        if '{' in line or '}' in line:
+            if depth == 1 and _CHAIN_OPEN_RE.fullmatch(line):
+                depth = 2
+                continue
+            # Allow inline set literals like `{ 22, 80, 443 }` or `{ tcp, udp }` inside a rule,
+            # provided braces stay strictly balanced on that single rule line and depth remains 2.
+            if depth == 2 and line.count('{') == line.count('}'):
+                continue
+            raise ValueError(f'Disallowed block nesting in nft line: {line}')
+
+    if depth != 0 or not saw_table_def:
+        raise ValueError('Incomplete or unbalanced photon nft table definition')
+    return script
 
 
 def execute_operations(payload: dict) -> tuple[bool, str]:
@@ -165,6 +276,30 @@ def execute_operations(payload: dict) -> tuple[bool, str]:
         return False, 'operations must be a list'
 
     for op in ops:
+        if isinstance(op, dict) and op.get('action') == 'nft_apply_photon':
+            table = str(op.get('table', '')).strip()
+            script = _validate_photon_nft_script(table, op.get('script', ''))
+            # Best-effort delete of any pre-existing table so chains/hooks recreate cleanly
+            try:
+                subprocess.run(['nft', 'delete', 'table', 'inet', table], capture_output=True, text=True, timeout=10)
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                pass
+            tmp_path = None
+            try:
+                fd, tmp_path = tempfile.mkstemp(prefix='vfw_photon_', suffix='.nft')
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    f.write(script)
+                res = subprocess.run(['nft', '-f', tmp_path], capture_output=True, text=True, timeout=30)
+                if res.returncode != 0:
+                    return False, (res.stderr or res.stdout or 'nft -f failed').strip()
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+            continue
+
         cmds = build_argv_for_op(op)
         op_ignore = bool(op.get('ignore_errors', False))
         for argv, best_effort in cmds:

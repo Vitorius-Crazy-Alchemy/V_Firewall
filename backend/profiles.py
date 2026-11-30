@@ -17,6 +17,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from backend.version import VERSION, CODENAME, APP_NAME
+
 logger = logging.getLogger('vfirewall.profiles')
 
 BASE_DIR = Path(__file__).resolve().parent.parent / '.storage'
@@ -71,6 +73,19 @@ DEFAULT_SETTINGS = {
     "lineage_guard_enabled": True,
     "lineage_freeze_enabled": True,
     "lineage_lease_preset": 1,
+    "photonic_enabled": True,
+    "photonic_coherence_enabled": True,
+    "photonic_phaselock_enabled": False,
+    "photonic_phaselock_epoch_sec": 30,
+    "photonic_phaselock_ports": [22, 9090],
+    "photonic_phaselock_lease_minutes": 15,
+    "photonic_wdm_enabled": False,
+    "photonic_active_coupons": [],
+    "photonic_substrate_iface": "",
+    "photonic_auto_vpn_lock": False,
+    "photonic_prism_refract": True,
+    "ids_always_monitor": True,
+    "ids_include_multicast": False,
     # active_profile is intentionally NOT listed here — absence signals fresh install
 }
 
@@ -154,9 +169,9 @@ class ProfileManager:
         """Persist config to disk atomically with fallback."""
         with self._lock:
             try:
-                self._config['version'] = '3.4'
-                self._config['codename'] = 'GEOS'
-                self._config['app_name'] = 'V Firewall'
+                self._config['version'] = VERSION
+                self._config['codename'] = CODENAME
+                self._config['app_name'] = APP_NAME
                 self._config['active_profile'] = self._active_profile
                 target_file = CONFIG_FILE
                 try:
@@ -307,9 +322,7 @@ class ProfileManager:
                 rich = f'rule port port="{port}" protocol="{proto}" reject'
                 commands.append(f'firewall-cmd --permanent --zone={q_zone} --add-rich-rule={shlex.quote(rich)} 2>/dev/null || true')
 
-        # 8. Blocked applications (handled safely after batch)
-        for app in profile.get('blocked_apps', []):
-            commands.append(f"# BLOCKED_APP:{app}")
+        # 8. Blocked applications are applied safely after the batch completes
 
         # 9. Logging configuration (native firewalld log-denied)
         log_level = profile.get('logging', 'minimal')
@@ -526,6 +539,10 @@ class FirewallLogger:
     PORT_SCAN = 'port_scan_detected'
     HONEYPOT_HIT = 'honeypot_hit'
     HONEYPOT_AUTO_BAN = 'honeypot_auto_ban'
+    PHOTONIC_COUPON = 'photonic_coupon_transfer'
+    PHOTONIC_PHASE_UNLOCK = 'photonic_phase_unlock'
+    PHOTONIC_TAP_ALERT = 'photonic_tap_alert'
+    PHOTONIC_TUNNEL_ECLIPSE = 'photonic_tunnel_eclipse'
     CONFIG_CHANGED = 'config_changed'
     FIREWALL_RELOADED = 'firewall_reloaded'
     EXPORT = 'rules_exported'

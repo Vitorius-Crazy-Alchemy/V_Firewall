@@ -20,11 +20,25 @@ import pwd
 
 from backend.dbus_client import FirewallDbusClient
 from backend.privileged_helper import execute_operations
+from backend.version import VERSION, CODENAME
 
 logger = logging.getLogger('vitorius.core')
 
-HELPER_BIN = '/usr/libexec/v-firewall-helper'
-HELPER_POLICY = '/usr/share/polkit-1/actions/com.v.firewall.policy'
+HELPER_CANDIDATES = (
+    ('/usr/libexec/v-firewall-helper', '/usr/share/polkit-1/actions/com.v.firewall.policy'),
+    ('/usr/local/libexec/v-firewall-helper', '/etc/polkit-1/actions/com.v.firewall.policy'),
+    ('/usr/local/libexec/v-firewall-helper', '/usr/local/share/polkit-1/actions/com.v.firewall.policy'),
+)
+HELPER_BIN = HELPER_CANDIDATES[0][0]
+HELPER_POLICY = HELPER_CANDIDATES[0][1]
+
+
+def resolve_installed_helper() -> Optional[str]:
+    """Return path to an installed helper binary paired with a valid Polkit policy."""
+    for bin_path, policy_path in HELPER_CANDIDATES:
+        if os.path.isfile(bin_path) and os.path.isfile(policy_path):
+            return bin_path
+    return None
 
 
 
@@ -286,9 +300,10 @@ class FirewallCore:
                     self.invalidate_cache()
                 return ok, msg
 
-            if os.path.isfile(HELPER_BIN) and os.path.isfile(HELPER_POLICY):
+            helper_bin = resolve_installed_helper()
+            if helper_bin:
                 res = subprocess.run(
-                    ['pkexec', HELPER_BIN],
+                    ['pkexec', helper_bin],
                     input=json.dumps({'operations': operations}),
                     capture_output=True,
                     text=True,
@@ -319,13 +334,12 @@ class FirewallCore:
             self._cache_time.clear()
 
     def empty_caches(self):
-        """Flushes internal memory caches, kernel routing caches, and system resolver caches."""
+        """Flushes internal memory caches and system DNS resolver caches."""
         self.invalidate_cache()
-        for cmd in ['resolvectl flush-caches', 'ip route flush cache']:
-            try:
-                subprocess.run(['bash', '-c', f'{cmd} 2>/dev/null || true'], capture_output=True, timeout=2.0)
-            except Exception:
-                pass
+        try:
+            subprocess.run(['resolvectl', 'flush-caches'], capture_output=True, timeout=2.0)
+        except Exception:
+            pass
 
     def execute_batch(self, commands: list[str]) -> tuple[bool, str]:
         """Execute a batch of firewall-cmd commands in ONE single privileged transaction."""
@@ -425,14 +439,21 @@ class FirewallCore:
         return flatpaks.get(key)
 
     def _check_firewalld(self) -> None:
-        """Check if firewalld daemon is active and update internal state.
-        For unit tests we simply query the state; any failure marks it as not running.
-        """
-        try:
-            res = subprocess.run(['firewall-cmd', '--state'], capture_output=True, text=True, timeout=1.5)
-            self._running = (res.returncode == 0)
-        except Exception:
-            self._running = False
+        """Check if firewalld daemon is active and update internal state."""
+        running = False
+        if self._dbus is not None:
+            try:
+                if self._dbus.get_default_zone() is not None:
+                    running = True
+            except Exception:
+                pass
+        if not running:
+            try:
+                res = subprocess.run(['firewall-cmd', '--state'], capture_output=True, text=True, timeout=1.5)
+                running = (res.returncode == 0)
+            except Exception:
+                running = False
+        self._running = running
         with self._lock:
             self._cache['is_running'] = self._running
             self._cache_time['is_running'] = time.time()
@@ -444,8 +465,6 @@ class FirewallCore:
                 return self._cache['is_running']
         self._check_firewalld()
         with self._lock:
-            self._cache['is_running'] = self._running
-            self._cache_time['is_running'] = now
             return self._running
 
     def get_state(self) -> str:
@@ -707,7 +726,7 @@ class FirewallCore:
             return []
 
     def _can_use_helper(self) -> bool:
-        return self._use_pkexec and os.path.isfile(HELPER_BIN) and os.path.isfile(HELPER_POLICY)
+        return self._use_pkexec and resolve_installed_helper() is not None
 
     def _exec_fw_action(self, args: list[str], permanent: bool = True, ignore_runtime_err: bool = False) -> bool:
         """Execute a firewall-cmd action cleanly across runtime and optional permanent scope."""
@@ -1151,8 +1170,9 @@ class FirewallCore:
             commands.append(f'firewall-cmd --permanent --zone={q_zone} --add-rich-rule={rich} 2>/dev/null || true')
             if str(port) not in ('80', '443', '53', '22', '123', '67', '68', '5353'):
                 ipt_port = shlex.quote(self._format_iptables_port(str(port)))
-                commands.append(f'firewall-cmd --direct --add-rule ipv4 filter OUTPUT 0 -p {shlex.quote(proto)} --dport {ipt_port} -j REJECT 2>/dev/null || true')
-                commands.append(f'firewall-cmd --direct --add-rule ipv4 filter INPUT 0 -p {shlex.quote(proto)} --dport {ipt_port} -j REJECT 2>/dev/null || true')
+                for fam in ('ipv4', 'ipv6'):
+                    commands.append(f'firewall-cmd --direct --add-rule {fam} filter OUTPUT 0 -p {shlex.quote(proto)} --dport {ipt_port} -j REJECT 2>/dev/null || true')
+                    commands.append(f'firewall-cmd --direct --add-rule {fam} filter INPUT 0 -p {shlex.quote(proto)} --dport {ipt_port} -j REJECT 2>/dev/null || true')
             commands.extend(self._ss_kill_port_cmds(str(port)))
 
         for ip in active_remote_ips:
@@ -1219,15 +1239,15 @@ class FirewallCore:
         for port, proto in ports_to_unblock:
             q_proto = shlex.quote(proto)
             q_port = shlex.quote(self._format_iptables_port(str(port)))
-            commands.append(f'firewall-cmd --direct --remove-rule ipv4 filter OUTPUT 0 -p {q_proto} --dport {q_port} -j REJECT 2>/dev/null || true')
-            commands.append(f'firewall-cmd --direct --remove-rule ipv4 filter INPUT 0 -p {q_proto} --dport {q_port} -j REJECT 2>/dev/null || true')
+            for fam in ('ipv4', 'ipv6'):
+                commands.append(f'firewall-cmd --direct --remove-rule {fam} filter OUTPUT 0 -p {q_proto} --dport {q_port} -j REJECT 2>/dev/null || true')
+                commands.append(f'firewall-cmd --direct --remove-rule {fam} filter INPUT 0 -p {q_proto} --dport {q_port} -j REJECT 2>/dev/null || true')
 
         for ip in (remote_ips or []):
             family = self._parse_ip_family(ip) or 'ipv4'
             commands.append(f'firewall-cmd --direct --remove-rule {family} filter OUTPUT 0 -d {shlex.quote(ip)} -j REJECT 2>/dev/null || true')
 
         commands.append('resolvectl flush-caches 2>/dev/null || true')
-        commands.append('ip route flush cache 2>/dev/null || true')
         return self.execute_batch(commands)
 
     def block_service(self, service_name: str, zone: str = None, ports: list = None) -> tuple[bool, str]:
@@ -1303,6 +1323,17 @@ class FirewallCore:
                 ipaddress.ip_address(to_addr)
             except ValueError:
                 return False
+        if self._can_use_helper():
+            ok, _ = self.execute_structured([{
+                'action': 'add_forward_port',
+                'zone': zone,
+                'port': port,
+                'protocol': protocol,
+                'to_port': to_port,
+                'to_addr': to_addr,
+                'permanent': True,
+            }])
+            return ok
         fwd = f'port={port}:proto={protocol}:toport={to_port}'
         if to_addr:
             fwd += f':toaddr={to_addr}'
@@ -1311,6 +1342,47 @@ class FirewallCore:
         ok, _ = self.execute_batch([
             f'firewall-cmd --zone={q_z} --add-forward-port={q_fwd}',
             f'firewall-cmd --permanent --zone={q_z} --add-forward-port={q_fwd}',
+        ])
+        return ok
+
+    def remove_forward_port(self, zone: str, port: str, protocol: str,
+                            to_port: str, to_addr: str = '') -> bool:
+        port = str(port).strip()
+        to_port = str(to_port).strip()
+        protocol = str(protocol).strip().lower()
+        to_addr = str(to_addr).strip()
+        if (
+            not self.is_running()
+            or not self._is_valid_token(zone)
+            or not self._is_valid_port(port)
+            or not self._is_valid_port(to_port)
+            or protocol not in self._PROTOS
+        ):
+            return False
+        if to_addr:
+            try:
+                ipaddress.ip_address(to_addr)
+            except ValueError:
+                return False
+        if self._can_use_helper():
+            ok, _ = self.execute_structured([{
+                'action': 'remove_forward_port',
+                'zone': zone,
+                'port': port,
+                'protocol': protocol,
+                'to_port': to_port,
+                'to_addr': to_addr,
+                'permanent': True,
+            }])
+            return ok
+        fwd = f'port={port}:proto={protocol}:toport={to_port}'
+        if to_addr:
+            fwd += f':toaddr={to_addr}'
+        q_z = shlex.quote(zone)
+        q_fwd = shlex.quote(fwd)
+        ok, _ = self.execute_batch([
+            f'firewall-cmd --zone={q_z} --remove-forward-port={q_fwd} 2>/dev/null || true',
+            f'firewall-cmd --permanent --zone={q_z} --remove-forward-port={q_fwd} 2>/dev/null || true',
         ])
         return ok
 
@@ -1433,6 +1505,48 @@ class FirewallCore:
         rule = f'rule log prefix="VitoriusFW_{zone}_DENY " level="warning" limit value="5/m" drop'
         return self.add_rich_rule(zone, rule)
 
+    def get_log_denied(self) -> str:
+        """Query firewalld global --get-log-denied setting ('off', 'all', 'unicast', etc.)."""
+        now = time.time()
+        with self._lock:
+            if 'log_denied' in self._cache and (now - self._cache_time.get('log_denied', 0)) < 15.0:
+                return self._cache['log_denied']
+        if not self.is_running():
+            return 'off'
+        val = 'unknown'
+        try:
+            res = subprocess.run(['firewall-cmd', '--get-log-denied'], capture_output=True, text=True, timeout=2.0)
+            if res.returncode == 0 and res.stdout.strip():
+                val = res.stdout.strip().lower()
+        except Exception:
+            pass
+        with self._lock:
+            self._cache['log_denied'] = val
+            self._cache_time['log_denied'] = now
+        return val
+
+    def set_log_denied(self, value: str = 'all') -> bool:
+        """Set firewalld global --set-log-denied level ('all', 'unicast', 'off')."""
+        val = str(value).strip().lower()
+        if not self.is_running() or val not in ('all', 'unicast', 'broadcast', 'multicast', 'off'):
+            return False
+        if self._can_use_helper():
+            ok, _ = self.execute_structured([{'action': 'set_log_denied', 'value': val}])
+            return ok
+        try:
+            if self._use_pkexec:
+                _pkexec_fw(f'--set-log-denied={val}')
+            else:
+                _fw(f'--set-log-denied={val}')
+            self.invalidate_cache()
+            return True
+        except PermissionError:
+            logger.info("Set log-denied cancelled by user")
+            return False
+        except Exception as e:
+            logger.error(f"Failed to set log-denied={val}: {e}")
+            return False
+
     # ── Reload / Runtime ────────────────────────────────────
 
     def reload(self) -> bool:
@@ -1455,7 +1569,7 @@ class FirewallCore:
             logger.error(f"Failed to reload: {e}")
             return False
 
-    # ── nftables Direct Access ──────────────────────────────────────
+    # ── nftables Direct Access & Photonic MTP Primitives ────────────
 
     def nft_list_ruleset(self) -> str:
         """Get the full nftables ruleset (read-only, no pkexec prompt)."""
@@ -1471,14 +1585,109 @@ class FirewallCore:
         except Exception:
             return []
 
+    def nft_list_table_json(self, table: str) -> dict:
+        """Read JSON representation of a single inet nft table without prompting for auth."""
+        if not re.fullmatch(r'^vfw_photon_[a-z0-9_]{1,32}$', str(table or '').strip()):
+            return {}
+        try:
+            res = subprocess.run(['nft', '-j', 'list', 'table', 'inet', table],
+                                 capture_output=True, text=True, timeout=2.0)
+            if res.returncode == 0 and res.stdout.strip():
+                return json.loads(res.stdout)
+        except Exception:
+            pass
+        return {}
+
+    def apply_photon_nft(self, table: str, script: str) -> tuple[bool, str]:
+        """Atomically apply a validated `inet vfw_photon_*` nftables policy table."""
+        from backend.privileged_helper import _validate_photon_nft_script
+        try:
+            validated = _validate_photon_nft_script(table, script)
+        except Exception as e:
+            return False, str(e)
+
+        if self._can_use_helper() or not self._use_pkexec:
+            return self.execute_structured([{'action': 'nft_apply_photon', 'table': table, 'script': validated}])
+
+        # Fallback: pkexec heredoc with single-quoted delimiter so zero shell expansion occurs
+        delim = '__VFW_PHOTON_NFT_EOF__'
+        if delim in validated:
+            return False, 'Invalid delimiter sequence in nft script'
+        batch_cmd = (
+            f"nft delete table inet {shlex.quote(table)} 2>/dev/null || true\n"
+            f"nft -f - <<'{delim}'\n{validated.rstrip()}\n{delim}"
+        )
+        try:
+            _run_pkexec_bash(batch_cmd, timeout=45)
+            self.invalidate_cache()
+            return True, "Photonic nftables policy applied"
+        except PermissionError:
+            return False, "Authorization was cancelled by user"
+        except subprocess.CalledProcessError as e:
+            err = (e.stderr or e.output or str(e)).strip()
+            return False, f"Failed: {err}"
+        except Exception as e:
+            return False, f"Failed: {e}"
+
+    def delete_photon_nft(self, table: str) -> tuple[bool, str]:
+        """Remove an `inet vfw_photon_*` nftables table cleanly."""
+        if not re.fullmatch(r'^vfw_photon_[a-z0-9_]{1,32}$', str(table or '').strip()):
+            return False, f"Invalid photon table name: {table}"
+        if self._can_use_helper() or not self._use_pkexec:
+            return self.execute_structured([{'action': 'nft_delete_photon', 'table': table}])
+        try:
+            _run_pkexec_bash(f'nft delete table inet {shlex.quote(table)} 2>/dev/null || true', timeout=45)
+            self.invalidate_cache()
+            return True, "Photonic nftables policy removed"
+        except PermissionError:
+            return False, "Authorization was cancelled by user"
+        except subprocess.CalledProcessError as e:
+            err = (e.stderr or e.output or str(e)).strip()
+            return False, f"Failed: {err}"
+        except Exception as e:
+            return False, f"Failed: {e}"
+
+    def apply_tc_attenuation(self, iface: str, delay_ms: int = 80, loss_pct: float = 0.0, rate_kbps: int = 0) -> tuple[bool, str]:
+        """Apply Linux tc optical attenuation/shaping on an interface."""
+        if not re.fullmatch(r'^[A-Za-z0-9_.-]{1,15}$', str(iface or '').strip()):
+            return False, f"Invalid interface name: {iface}"
+        if self._can_use_helper() or not self._use_pkexec:
+            return self.execute_structured([{
+                'action': 'tc_apply_attenuation',
+                'iface': iface,
+                'delay_ms': int(delay_ms),
+                'loss_pct': float(loss_pct),
+                'rate_kbps': int(rate_kbps),
+            }])
+        q_if = shlex.quote(iface)
+        cmds = [f'tc qdisc del dev {q_if} root 2>/dev/null || true']
+        if int(rate_kbps) > 0:
+            cmds.append(f'tc qdisc replace dev {q_if} root tbf rate {int(rate_kbps)}kbit burst 32kbit latency 400ms')
+        elif int(delay_ms) > 0 or float(loss_pct) > 0:
+            netem = f'tc qdisc replace dev {q_if} root netem'
+            if int(delay_ms) > 0:
+                netem += f' delay {int(delay_ms)}ms'
+            if float(loss_pct) > 0:
+                netem += f' loss {float(loss_pct):.1f}%'
+            cmds.append(netem)
+        return self.execute_batch(cmds)
+
+    def clear_tc_attenuation(self, iface: str) -> tuple[bool, str]:
+        """Clear Linux tc qdisc shaping on an interface."""
+        if not re.fullmatch(r'^[A-Za-z0-9_.-]{1,15}$', str(iface or '').strip()):
+            return False, f"Invalid interface name: {iface}"
+        if self._can_use_helper() or not self._use_pkexec:
+            return self.execute_structured([{'action': 'tc_clear', 'iface': iface}])
+        return self.execute_batch([f'tc qdisc del dev {shlex.quote(iface)} root 2>/dev/null || true'])
+
     # ── Export / Import ─────────────────────────────────────────────
 
     def export_rules(self, filepath: str) -> bool:
         """Export all zone configurations to a JSON file."""
         try:
             export_data = {
-                'version': '3.4',
-                'codename': 'GEOS',
+                'version': VERSION,
+                'codename': CODENAME,
                 'default_zone': self.get_default_zone(),
                 'zones': {}
             }
@@ -1503,7 +1712,10 @@ class FirewallCore:
             with open(filepath, 'r', encoding='utf-8') as f:
                 data = json.load(f)
 
-            if data.get('version') not in ('1.0', '1.1', '1.11', '1.24', '1.30', '2.0', '3.0', '3.0.0', '3.4', '3.4.0'):
+            if data.get('version') not in (
+                '1.0', '1.1', '1.11', '1.24', '1.30', '2.0', '3.0', '3.0.0',
+                '3.4', '3.4.0', '3.5', '3.5.0', '4.0', '4.0.0'
+            ):
                 return False, 'Unsupported export version'
 
             commands = []

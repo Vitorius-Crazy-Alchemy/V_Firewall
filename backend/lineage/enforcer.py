@@ -59,6 +59,7 @@ class LineageEnforcer:
         self.alert_callback = alert_callback
         self.enabled = enabled
         self.freeze_enabled = freeze_enabled
+        self.ids_ledger = None
 
         self._lock = threading.RLock()
         self._seen_events: dict[tuple, float] = {}
@@ -87,6 +88,14 @@ class LineageEnforcer:
                 items = sorted(self._seen_events.items(), key=lambda kv: kv[1], reverse=True)
                 self._seen_events = dict(items[: self._max_seen // 2])
 
+    def clear_seen_for_target(self, remote_ip: str, remote_port: int):
+        """Allow re-evaluation for connections to a target after lease expiration/revocation."""
+        with self._lock:
+            self._seen_events = {
+                k: ts for k, ts in self._seen_events.items()
+                if not (k[2] == remote_ip and int(k[3]) == int(remote_port))
+            }
+
     def inspect_connections(self, connections: list) -> list[LineageAlert]:
         """Evaluate a snapshot of ConnectionInfo objects and return any triggered alerts."""
         if not self.enabled:
@@ -108,6 +117,15 @@ class LineageEnforcer:
             remote_port = int(getattr(conn, 'remote_port', 0) or 0)
             if remote_port <= 0 or not self._is_external_ip(remote_ip):
                 continue
+
+            # Fast pre-check before walking the full /proc ancestry chain to PID 1
+            stat_fast = self.resolver._read_stat(pid)
+            if not stat_fast:
+                continue
+            fast_key = (pid, stat_fast.get('starttime', 0), remote_ip, remote_port)
+            with self._lock:
+                if fast_key in self._seen_events:
+                    continue
 
             tree = self.resolver.resolve_tree(pid)
             if not tree or not tree.nodes:
@@ -149,6 +167,22 @@ class LineageEnforcer:
                     details=f"LineageGuard [{anomaly_type}] PID {pid} ({leaf.name}) -> {remote_ip}:{remote_port}: {desc}",
                     extra={'signature_hash': tree.signature_hash, 'frozen': frozen},
                 )
+
+            if self.ids_ledger is not None:
+                try:
+                    self.ids_ledger.ingest_external(
+                        layer='lineage',
+                        classification=anomaly_type or 'LINEAGE_ANOMALY',
+                        severity='critical',
+                        src_ip=remote_ip,
+                        dst_port=int(remote_port or 0),
+                        protocol='PROC',
+                        details=f"PID {pid} ({leaf.name}) [{tree.summary}]: {desc}",
+                        threat_score=92,
+                        rule_marker=f"LINEAGE:{anomaly_type}",
+                    )
+                except Exception as e:
+                    logger.debug(f"IDS ledger ingest error (lineage): {e}")
 
             alert = LineageAlert(
                 pid=pid,

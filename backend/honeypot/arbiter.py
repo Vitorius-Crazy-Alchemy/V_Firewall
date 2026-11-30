@@ -122,6 +122,24 @@ class HoneypotArbiter:
         return commands
 
     def activate_redirections(self, active_decoys: list[dict], zone: str) -> tuple[bool, str]:
+        if hasattr(self.core, '_can_use_helper') and self.core._can_use_helper():
+            ops = []
+            for decoy in active_decoys:
+                ext_port = int(decoy['external_port'])
+                int_port = int(decoy['internal_port'])
+                proto = str(decoy.get('proto', 'tcp')).lower()
+                if proto not in ('tcp', 'udp'):
+                    proto = 'tcp'
+                in_use, svc = self.is_port_in_use_by_system(ext_port, proto)
+                if in_use:
+                    logger.warning(f"Arbiter: Skipping port {ext_port} redirect — system service '{svc}' is listening!")
+                    continue
+                ops.append({'action': 'add_port', 'zone': zone, 'port': str(ext_port), 'protocol': proto, 'permanent': True, 'ignore_errors': True})
+                ops.append({'action': 'add_forward_port', 'zone': zone, 'port': str(ext_port), 'protocol': proto, 'to_port': str(int_port), 'permanent': True, 'ignore_errors': True})
+            if not ops:
+                return True, "No active redirections required"
+            ops.append({'action': 'reload', 'ignore_errors': True})
+            return self.core.execute_structured(ops)
         commands = self.build_redirection_commands(active_decoys, zone)
         if not commands:
             return True, "No active redirections required"
@@ -129,6 +147,20 @@ class HoneypotArbiter:
         return self.core.execute_batch(commands)
 
     def deactivate_redirections(self, active_decoys: list[dict], zone: str) -> tuple[bool, str]:
+        if hasattr(self.core, '_can_use_helper') and self.core._can_use_helper():
+            ops = []
+            for decoy in active_decoys:
+                ext_port = int(decoy['external_port'])
+                int_port = int(decoy['internal_port'])
+                proto = str(decoy.get('proto', 'tcp')).lower()
+                if proto not in ('tcp', 'udp'):
+                    proto = 'tcp'
+                ops.append({'action': 'remove_forward_port', 'zone': zone, 'port': str(ext_port), 'protocol': proto, 'to_port': str(int_port), 'permanent': True, 'ignore_errors': True})
+                ops.append({'action': 'remove_port', 'zone': zone, 'port': str(ext_port), 'protocol': proto, 'permanent': True, 'ignore_errors': True})
+            if not ops:
+                return True, "No redirections to tear down"
+            ops.append({'action': 'reload', 'ignore_errors': True})
+            return self.core.execute_structured(ops)
         commands = self.build_teardown_commands(active_decoys, zone)
         if not commands:
             return True, "No redirections to tear down"
