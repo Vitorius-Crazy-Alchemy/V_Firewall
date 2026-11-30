@@ -7,7 +7,7 @@ from backend.monitor import NetworkMonitor
 from backend.profiles import ProfileManager, FirewallLogger
 from backend.scanner import ServiceAppScanner, ScannedItem
 
-__version__ = '3.0'
+__version__ = '3.4'
 __codename__ = 'GEOS'
 __author__ = 'Vitorius'
 __license__ = 'MIT'

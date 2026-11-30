@@ -26,10 +26,29 @@ class ProcessFreezer:
         Atomically freeze the entire process group.
         All child processes, sub-shells, and threads are immediately suspended.
         """
+        if pid <= 1 or pid == os.getpid():
+            return False
         try:
             target_pgid = pgid or os.getpgid(pid)
         except (ProcessLookupError, OSError):
             target_pgid = pid
+
+        # Never SIGSTOP PID <= 1 or our own process group
+        if target_pgid <= 1 or target_pgid == os.getpgid(0):
+            try:
+                os.kill(pid, signal.SIGSTOP)
+                with self._lock:
+                    self._frozen_groups[pid] = {
+                        'pgid': pid,
+                        'root_pid': pid,
+                        'pid_only': True,
+                        'metadata': metadata or {},
+                    }
+                logger.info(f"Process [{pid}] frozen individually via SIGSTOP (shared PGID protection).")
+                return True
+            except Exception as e:
+                logger.error(f"Failed freezing PID {pid}: {e}")
+                return False
 
         try:
             os.killpg(target_pgid, signal.SIGSTOP)
@@ -37,6 +56,7 @@ class ProcessFreezer:
                 self._frozen_groups[target_pgid] = {
                     'pgid': target_pgid,
                     'root_pid': pid,
+                    'pid_only': False,
                     'metadata': metadata or {},
                 }
             logger.info(f"Process Group [{target_pgid}] (root PID {pid}) frozen in kernel space via SIGSTOP.")
@@ -48,7 +68,12 @@ class ProcessFreezer:
             try:
                 os.kill(pid, signal.SIGSTOP)
                 with self._lock:
-                    self._frozen_groups[target_pgid] = {'pgid': target_pgid, 'root_pid': pid, 'metadata': metadata or {}}
+                    self._frozen_groups[target_pgid] = {
+                        'pgid': target_pgid,
+                        'root_pid': pid,
+                        'pid_only': True,
+                        'metadata': metadata or {},
+                    }
                 return True
             except Exception as e:
                 logger.error(f"Permission denied freezing PID {pid}: {e}")
@@ -59,8 +84,18 @@ class ProcessFreezer:
 
     def resume_process_group(self, pgid: int) -> bool:
         """Resume execution of a previously frozen process group."""
+        with self._lock:
+            entry = self._frozen_groups.get(pgid)
+        root_pid = entry.get('root_pid', pgid) if entry else pgid
+        pid_only = entry.get('pid_only', False) if entry else False
         try:
-            os.killpg(pgid, signal.SIGCONT)
+            if pid_only:
+                os.kill(root_pid, signal.SIGCONT)
+            else:
+                try:
+                    os.killpg(pgid, signal.SIGCONT)
+                except PermissionError:
+                    os.kill(root_pid, signal.SIGCONT)
             with self._lock:
                 self._frozen_groups.pop(pgid, None)
             logger.info(f"Process Group [{pgid}] resumed via SIGCONT.")
@@ -75,8 +110,18 @@ class ProcessFreezer:
 
     def terminate_process_group(self, pgid: int) -> bool:
         """Immediately purge an offending process group and its children from memory."""
+        with self._lock:
+            entry = self._frozen_groups.get(pgid)
+        root_pid = entry.get('root_pid', pgid) if entry else pgid
+        pid_only = entry.get('pid_only', False) if entry else False
         try:
-            os.killpg(pgid, signal.SIGKILL)
+            if pid_only:
+                os.kill(root_pid, signal.SIGKILL)
+            else:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except PermissionError:
+                    os.kill(root_pid, signal.SIGKILL)
             with self._lock:
                 self._frozen_groups.pop(pgid, None)
             logger.warning(f"Offending Process Group [{pgid}] eradicated via SIGKILL.")

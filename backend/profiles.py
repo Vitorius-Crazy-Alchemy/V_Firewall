@@ -66,6 +66,11 @@ DEFAULT_SETTINGS = {
     "honeypot_tarpit_mode": True,
     "honeypot_notify_on_probe": True,
     "honeypot_decoys": ["ssh", "http", "telnet"],
+    "honeypot_morph_mode": "polymorphic",
+    "honeypot_deflator_enabled": True,
+    "lineage_guard_enabled": True,
+    "lineage_freeze_enabled": True,
+    "lineage_lease_preset": 1,
     # active_profile is intentionally NOT listed here — absence signals fresh install
 }
 
@@ -149,7 +154,7 @@ class ProfileManager:
         """Persist config to disk atomically with fallback."""
         with self._lock:
             try:
-                self._config['version'] = '3.0'
+                self._config['version'] = '3.4'
                 self._config['codename'] = 'GEOS'
                 self._config['app_name'] = 'V Firewall'
                 self._config['active_profile'] = self._active_profile
@@ -377,10 +382,13 @@ class ProfileManager:
             RULES_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
             backup_file = RULES_BACKUP_DIR / f'rules_backup_{timestamp}.json'
+            if backup_file.exists():
+                backup_file = RULES_BACKUP_DIR / f'rules_backup_{datetime.now().strftime("%Y%m%d_%H%M%S_%f")}.json'
             if firewall_core.is_running():
-                firewall_core.export_rules(str(backup_file))
-                logger.info(f"Rules backed up to {backup_file}")
-                return str(backup_file)
+                if firewall_core.export_rules(str(backup_file)):
+                    logger.info(f"Rules backed up to {backup_file}")
+                    return str(backup_file)
+                logger.warning(f"Backup export failed for {backup_file}")
             return None
         except Exception as e:
             logger.warning(f"Backup failed: {e}")
@@ -476,7 +484,7 @@ class ProfileManager:
     def is_service_blocked(self, service_name: str) -> bool:
         norm = service_name.lower().strip()
         blocked = [b.lower().strip() for b in self.get_settings().get('blocked_services', [])]
-        return any(norm == b or norm in b or b in norm for b in blocked)
+        return norm in blocked
 
     def set_service_blocked(self, service_name: str, blocked: bool):
         norm = service_name.lower().strip()
@@ -553,12 +561,14 @@ class FirewallLogger:
                 try:
                     with open(self._log_file, 'r', encoding='utf-8') as f:
                         data = json.load(f)
-                        self._events = data.get('events', [])[-self._max_entries:]
-                        saved_stats = data.get('stats', {})
-                        self._stats['total_events'] = saved_stats.get('total_events', 0)
-                        self._stats['blocked_connections'] = saved_stats.get('blocked_connections', 0)
-                        self._stats['rules_changed'] = saved_stats.get('rules_changed', 0)
-                        self._stats['alerts'] = saved_stats.get('alerts', 0)
+                        if isinstance(data, dict):
+                            self._events = data.get('events', [])[-self._max_entries:]
+                            saved_stats = data.get('stats', {})
+                            if isinstance(saved_stats, dict):
+                                self._stats['total_events'] = saved_stats.get('total_events', 0)
+                                self._stats['blocked_connections'] = saved_stats.get('blocked_connections', 0)
+                                self._stats['rules_changed'] = saved_stats.get('rules_changed', 0)
+                                self._stats['alerts'] = saved_stats.get('alerts', 0)
                 except Exception as e:
                     logger.error(f"Error loading event log: {e}")
 
@@ -652,6 +662,9 @@ class FirewallLogger:
         with self._lock:
             events_snapshot = list(self._events)
         try:
+            parent_dir = os.path.dirname(os.path.abspath(filepath))
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
             if fmt == 'json':
                 with open(filepath, 'w', encoding='utf-8') as f:
                     json.dump(events_snapshot, f, indent=2)

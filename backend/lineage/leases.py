@@ -108,9 +108,17 @@ class EphemeralLeaseManager:
             target_zone = 'public'
 
         try:
-            family = 'ipv6' if ipaddress.ip_address(target_ip).version == 6 else 'ipv4'
+            addr = ipaddress.ip_address(target_ip.strip())
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+                addr = addr.ipv4_mapped
+            target_ip = str(addr)
+            family = 'ipv6' if addr.version == 6 else 'ipv4'
         except ValueError:
             family = 'ipv4'
+        protocol = protocol.lower().strip()
+        if protocol not in ('tcp', 'udp', 'sctp', 'dccp'):
+            protocol = 'tcp'
+        port_num = max(1, min(65535, int(target_port)))
 
         lease_id = str(uuid.uuid4())[:8]
         now = time.time()
@@ -122,7 +130,7 @@ class EphemeralLeaseManager:
             expires_at = now + duration_sec
 
         # Construct runtime rich rule (permanent=False so it leaves no footprint on reboot)
-        rule = f'rule family="{family}" destination address="{target_ip}" port port="{int(target_port)}" protocol="{protocol}" accept'
+        rule = f'rule family="{family}" destination address="{target_ip}" port port="{port_num}" protocol="{protocol}" accept'
         if self.core and getattr(self.core, 'is_running', lambda: False)():
             try:
                 self.core.add_rich_rule(target_zone, rule, permanent=False)
@@ -132,7 +140,7 @@ class EphemeralLeaseManager:
         lease = EphemeralLease(
             lease_id=lease_id,
             target_ip=target_ip,
-            target_port=int(target_port),
+            target_port=port_num,
             protocol=protocol,
             pid=pid,
             pgid=pgid,

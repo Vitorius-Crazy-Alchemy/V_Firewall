@@ -304,6 +304,7 @@ class ServiceAppScanner:
             # 6. Current active firewall zone settings & blocked apps
             active_zone_services = set()
             active_zone_ports = set()
+            zone_services_known = False
             blocked_apps = set()
             blocked_services = set()
 
@@ -314,6 +315,14 @@ class ServiceAppScanner:
                     active_zone_services = set(s.lower() for s in settings.get('services', []))
                     for p in settings.get('ports', []):
                         active_zone_ports.add(f"{p['port']}/{p['protocol']}".lower())
+                    if hasattr(firewall_core, 'get_active_zones'):
+                        for az in firewall_core.get_active_zones():
+                            if az != def_zone:
+                                az_settings = firewall_core.get_zone_settings(az)
+                                active_zone_services.update(s.lower() for s in az_settings.get('services', []))
+                                for p in az_settings.get('ports', []):
+                                    active_zone_ports.add(f"{p['port']}/{p['protocol']}".lower())
+                    zone_services_known = True
                 except Exception as e:
                     logger.debug(f"Error checking firewall settings during scan: {e}")
 
@@ -402,18 +411,18 @@ class ServiceAppScanner:
                     is_running = is_unit_running or has_listeners
 
                     # Determine if blocked or allowed.
-                    # Priority 1: explicitly in blocked_services / blocked_apps → disabled
-                    # Priority 2: firewalld is running and zone has services listed → check membership
-                    # Priority 3: firewalld not running or zone has no services listed → default enabled
+                    # Priority 1: explicitly in blocked_services -> disabled
+                    # Priority 2: firewalld is running and zone settings loaded -> check service/port membership
+                    # Priority 3: firewalld not running -> default enabled
                     is_enabled = True
                     if svc_id in blocked_services:
                         is_enabled = False
-                    elif active_zone_services:
-                        # Only mark as disabled if firewalld is active and this service
-                        # is genuinely absent from the zone's allowed services list.
-                        if svc_id not in active_zone_services:
+                    elif zone_services_known:
+                        ports_open = bool(svc_ports) and all(
+                            f"{p_num}/{p_pr}".lower() in active_zone_ports for p_num, p_pr in svc_ports
+                        )
+                        if svc_id not in active_zone_services and not ports_open:
                             is_enabled = False
-                    # else: firewalld not running or zone empty → leave as True (don't alarm the user)
 
                     item_id = f"svc:{svc_id}"
                     item = ScannedItem(
@@ -483,8 +492,14 @@ class ServiceAppScanner:
 
                 # Check if running
                 active_pids = []
+                exe_low = exe_name.lower()
                 for p_name, p_data in running_procs.items():
-                    if exe_name.lower() in p_name.lower() or norm_name in p_name.lower():
+                    pn_low = p_name.lower()
+                    if (
+                        pn_low == exe_low
+                        or (len(exe_low) >= 3 and exe_low in pn_low)
+                        or (len(norm_name) >= 3 and norm_name in pn_low)
+                    ):
                         active_pids.extend(p_data.get('pids', []))
 
                 is_running = len(active_pids) > 0
@@ -592,6 +607,10 @@ class ServiceAppScanner:
         """Empty cached scanned items."""
         self._cached_items = []
 
+    def remove_cached_item(self, item_id: str):
+        """Remove a single item from cached scanned items."""
+        self._cached_items = [i for i in self._cached_items if i.id != item_id]
+
     # ── Discovery Helpers ───────────────────────────────────────────
 
     def _scan_systemd_units(self) -> dict:
@@ -664,13 +683,15 @@ class ServiceAppScanner:
                 if proc.returncode == 0:
                     for line in proc.stdout.splitlines():
                         parts = line.split()
-                        if len(parts) >= 4:
+                        if len(parts) >= 5:
                             proto = parts[0].lower()
-                            local = parts[3]
+                            local = parts[4]
                             port = local.rsplit(':', 1)[-1] if ':' in local else ''
                             if port.isdigit():
                                 key = f"{port}/{proto}".lower()
-                                listeners[key] = [{'ip': local, 'port': port, 'proto': proto, 'pid': 0, 'program': ''}]
+                                listeners.setdefault(key, []).append({
+                                    'ip': local, 'port': port, 'proto': proto, 'pid': 0, 'program': ''
+                                })
             except Exception:
                 pass
         return listeners
@@ -678,32 +699,33 @@ class ServiceAppScanner:
     @staticmethod
     def _is_flatpak_network_unshared(app_id: str) -> bool:
         """Check Flatpak user/system override INI files directly without spawning per-app subprocesses."""
+        # Check system first, then user override (user overrides take precedence over system overrides)
         override_paths = [
-            os.path.expanduser(f'~/.local/share/flatpak/overrides/{app_id}'),
             f'/var/lib/flatpak/overrides/{app_id}',
+            os.path.expanduser(f'~/.local/share/flatpak/overrides/{app_id}'),
         ]
+        unshared = False
         for ov_path in override_paths:
             try:
                 if not os.path.isfile(ov_path):
                     continue
                 with open(ov_path, 'r', encoding='utf-8', errors='ignore') as f:
                     content = f.read()
-                # Check for shared=!network or unshare=network in [Context]
-                if 'unshare=network' in content or 'shared=!network' in content:
-                    return True
                 for line in content.splitlines():
                     s = line.strip()
                     if s.startswith('shared='):
                         tokens = [t.strip() for t in s[7:].split(';') if t.strip()]
                         if '!network' in tokens:
-                            return True
+                            unshared = True
+                        elif 'network' in tokens:
+                            unshared = False
                     elif s.startswith('unshare='):
                         tokens = [t.strip() for t in s[8:].split(';') if t.strip()]
                         if 'network' in tokens:
-                            return True
+                            unshared = True
             except Exception:
                 pass
-        return False
+        return unshared
 
     def _scan_flatpaks(self) -> dict:
         """Scan installed Flatpak applications and their network override status."""
@@ -754,7 +776,7 @@ class ServiceAppScanner:
                     if not cp.has_section('Desktop Entry'):
                         continue
                     e = cp['Desktop Entry']
-                    if e.getboolean('NoDisplay', fallback=False):
+                    if e.getboolean('NoDisplay', fallback=False) or e.getboolean('Hidden', fallback=False):
                         continue
                     if e.get('Type') != 'Application':
                         continue
@@ -786,7 +808,7 @@ class ServiceAppScanner:
                         break
 
                     exec_name = os.path.basename(exec_path) if exec_path else ''
-                    if not exec_name or exec_name.endswith('.sh') or exec_name in ('pkexec', 'sudo', 'gdm'):
+                    if not exec_name or exec_name.endswith('.sh') or exec_name in ('pkexec', 'sudo', 'gdm', 'flatpak', 'xdg-open', 'gio'):
                         continue
 
                     key = exec_name.lower()
@@ -893,15 +915,16 @@ class ServiceAppScanner:
                     commands.append(f'firewall-cmd --zone={q_z} --add-port={q_pp} 2>/dev/null || true')
                     commands.append(f'firewall-cmd --permanent --zone={q_z} --add-port={q_pp} 2>/dev/null || true')
                 # Clean up any leftover direct rules
-                commands.append(f'firewall-cmd --direct --remove-rule ipv4 filter OUTPUT 0 -p {shlex.quote(proto)} --dport {shlex.quote(str(port))} -j REJECT 2>/dev/null || true')
-                commands.append(f'firewall-cmd --direct --remove-rule ipv4 filter INPUT 0 -p {shlex.quote(proto)} --dport {shlex.quote(str(port))} -j REJECT 2>/dev/null || true')
+                ipt_port = shlex.quote(str(port).replace('-', ':'))
+                commands.append(f'firewall-cmd --direct --remove-rule ipv4 filter OUTPUT 0 -p {shlex.quote(proto)} --dport {ipt_port} -j REJECT 2>/dev/null || true')
+                commands.append(f'firewall-cmd --direct --remove-rule ipv4 filter INPUT 0 -p {shlex.quote(proto)} --dport {ipt_port} -j REJECT 2>/dev/null || true')
 
             # 3. Unset systemd IPAddressDeny if unit exists
             if item.systemd_unit and not is_protected_system_resolver:
                 q_unit = shlex.quote(item.systemd_unit)
                 commands.append(f'systemctl set-property --runtime {q_unit} IPAddressAllow=any IPAddressDeny= 2>/dev/null || true')
                 commands.append(f'systemctl --user set-property --runtime {q_unit} IPAddressAllow=any IPAddressDeny= 2>/dev/null || true')
-                commands.append(f'systemctl restart {q_unit} 2>/dev/null || systemctl start {q_unit} 2>/dev/null || true')
+                commands.append(f'systemctl try-restart {q_unit} 2>/dev/null || true')
 
             # 4. Clear cgroup iptables reject rules for active PIDs
             for pid in item.pids:
@@ -944,8 +967,16 @@ class ServiceAppScanner:
                     commands.append(f'firewall-cmd --permanent --zone={q_z} --remove-port={q_pp} 2>/dev/null || true')
                     commands.append(f'firewall-cmd --zone={q_z} --add-rich-rule={rich} 2>/dev/null || true')
                     commands.append(f'firewall-cmd --permanent --zone={q_z} --add-rich-rule={rich} 2>/dev/null || true')
-                commands.append(f'ss -K sport = :{shlex.quote(str(port))} 2>/dev/null || true')
-                commands.append(f'ss -K dport = :{shlex.quote(str(port))} 2>/dev/null || true')
+                if '-' in str(port):
+                    try:
+                        lo, hi = (int(x) for x in str(port).split('-', 1))
+                        commands.append(f'ss -K "sport >= :{lo} and sport <= :{hi}" 2>/dev/null || true')
+                        commands.append(f'ss -K "dport >= :{lo} and dport <= :{hi}" 2>/dev/null || true')
+                    except ValueError:
+                        pass
+                else:
+                    commands.append(f'ss -K sport = :{shlex.quote(str(port))} 2>/dev/null || true')
+                    commands.append(f'ss -K dport = :{shlex.quote(str(port))} 2>/dev/null || true')
 
             # 3. Terminate active sockets and apply cgroup v2 reject for running PIDs
             for pid in item.pids:
@@ -971,7 +1002,7 @@ class ServiceAppScanner:
                 q_unit = shlex.quote(item.systemd_unit)
                 commands.append(f'systemctl set-property --runtime {q_unit} IPAddressDeny=any 2>/dev/null || true')
                 commands.append(f'systemctl --user set-property --runtime {q_unit} IPAddressDeny=any 2>/dev/null || true')
-                commands.append(f'systemctl restart {q_unit} 2>/dev/null || true')
+                commands.append(f'systemctl try-restart {q_unit} 2>/dev/null || true')
 
             commands.append('firewall-cmd --reload 2>/dev/null || true')
 

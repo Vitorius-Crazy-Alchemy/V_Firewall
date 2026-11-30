@@ -27,7 +27,7 @@ def _hex_to_ip(hex_str: str) -> str:
     """Convert hex IP from /proc/net to dotted notation."""
     try:
         addr_long = int(hex_str, 16)
-        return socket.inet_ntoa(struct.pack('<L', addr_long))
+        return socket.inet_ntoa(struct.pack('=I', addr_long))
     except Exception:
         return hex_str
 
@@ -36,7 +36,7 @@ def _hex_to_ipv6(hex_str: str) -> str:
     """Convert hex IPv6 from /proc/net/tcp6 to colon-hex notation."""
     try:
         b = bytes.fromhex(hex_str)
-        words = struct.unpack('<4I', b)
+        words = struct.unpack('=4I', b)
         ip_bytes = struct.pack('>4I', *words)
         return socket.inet_ntop(socket.AF_INET6, ip_bytes)
     except Exception:
@@ -131,6 +131,9 @@ class BandwidthTracker:
                 if dt < 0.5 and self._rates:
                     return dict(self._rates)
                 if dt > 0:
+                    for iface in list(self._rates.keys()):
+                        if iface not in current_stats:
+                            del self._rates[iface]
                     for iface, stats in current_stats.items():
                         prev = self._prev_stats.get(iface, {})
                         rx_rate = (stats['rx_total'] - prev.get('rx_total', stats['rx_total'])) / dt
@@ -154,6 +157,7 @@ class NetworkMonitor:
 
     def __init__(self):
         self._running = False
+        self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._connections: list[ConnectionInfo] = []
         self._bandwidth = BandwidthTracker()
@@ -318,7 +322,8 @@ class NetworkMonitor:
                 remote_port = conn.raddr.port if conn.raddr else 0
                 program = ''
                 if conn.pid:
-                    cached = self._pid_name_cache.get(conn.pid)
+                    with self._lock:
+                        cached = self._pid_name_cache.get(conn.pid)
                     try:
                         proc = psutil.Process(conn.pid)
                         ctime = proc.create_time()
@@ -326,18 +331,22 @@ class NetworkMonitor:
                             program = cached[1]
                         else:
                             program = proc.name()
-                            self._pid_name_cache[conn.pid] = (ctime, program)
+                            with self._lock:
+                                self._pid_name_cache[conn.pid] = (ctime, program)
                     except (psutil.NoSuchProcess, psutil.AccessDenied):
                         program = '?'
-                self._trim_pid_cache()
+                with self._lock:
+                    self._trim_pid_cache()
 
+                raw_status = getattr(conn, 'status', '')
+                state = 'ACTIVE' if (conn.type == socket.SOCK_DGRAM and raw_status in ('', 'NONE')) else (raw_status or 'ACTIVE')
                 info = ConnectionInfo(
                     protocol=('TCP6' if is_v6 else 'TCP') if conn.type == socket.SOCK_STREAM else ('UDP6' if is_v6 else 'UDP'),
                     local_ip=conn.laddr.ip,
                     local_port=conn.laddr.port,
                     remote_ip=remote_ip,
                     remote_port=remote_port,
-                    state=conn.status if hasattr(conn, 'status') else 'ACTIVE',
+                    state=state,
                     pid=conn.pid or 0,
                     program=program,
                 )
@@ -456,6 +465,7 @@ class NetworkMonitor:
         if self._running:
             return
         self._running = True
+        self._stop_event.clear()
         self._thread = threading.Thread(target=self._monitor_loop, daemon=True)
         self._thread.start()
         logger.info("Network monitor started")
@@ -463,6 +473,7 @@ class NetworkMonitor:
     def stop(self):
         """Stop background monitoring."""
         self._running = False
+        self._stop_event.set()
         if self._thread:
             self._thread.join(timeout=5)
             self._thread = None
@@ -487,7 +498,7 @@ class NetworkMonitor:
             except Exception as e:
                 logger.error(f"Monitor loop error: {e}")
 
-            time.sleep(self._refresh_interval)
+            self._stop_event.wait(self._refresh_interval)
 
     def format_bytes(self, b: float) -> str:
         """Format bytes to human-readable string."""

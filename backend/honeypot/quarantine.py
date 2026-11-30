@@ -112,8 +112,14 @@ class QuarantineEngine:
         Returns the updated threat score.
         """
         norm_ip = self._normalize_ip(ip)
+        is_loopback_or_unspec = False
+        try:
+            addr = ipaddress.ip_address(norm_ip)
+            is_loopback_or_unspec = addr.is_loopback or addr.is_unspecified
+        except ValueError:
+            pass
         with self._lock:
-            if norm_ip in self.whitelist:
+            if norm_ip in self.whitelist or is_loopback_or_unspec:
                 logger.debug(f"Honeypot hit from whitelisted address {norm_ip} ignored.")
                 return 0
 
@@ -177,8 +183,14 @@ class QuarantineEngine:
     def isolate_host(self, ip: str, reason: str) -> bool:
         """Sever all sockets and enforce permanent/temporary drop rule."""
         norm_ip = self._normalize_ip(ip)
+        is_loopback_or_unspec = False
+        try:
+            addr = ipaddress.ip_address(norm_ip)
+            is_loopback_or_unspec = addr.is_loopback or addr.is_unspecified
+        except ValueError:
+            pass
         with self._lock:
-            if norm_ip in self.whitelist:
+            if norm_ip in self.whitelist or is_loopback_or_unspec:
                 self._isolating_ips.discard(norm_ip)
                 return False
 

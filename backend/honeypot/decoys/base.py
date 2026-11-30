@@ -62,6 +62,7 @@ class BaseDecoy(ABC):
 
     async def stop(self):
         """Stop listener and close active sockets."""
+        was_active = self.is_running or (self.server is not None)
         self.is_running = False
         if self.server:
             self.server.close()
@@ -70,7 +71,8 @@ class BaseDecoy(ABC):
             except Exception:
                 pass
             self.server = None
-        logger.info(f"Decoy [{self.name}] stopped.")
+        if was_active:
+            logger.info(f"Decoy [{self.name}] stopped.")
 
     async def _conn_wrapper(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         """Enforces concurrency limits, socket timeouts, and exception containment."""

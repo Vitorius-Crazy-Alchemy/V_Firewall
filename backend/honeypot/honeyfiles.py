@@ -211,9 +211,18 @@ class HoneyFileManager:
 
     def get_file_path(self, filename: str) -> Optional[Path]:
         """Safely lookup path for a staged canary file, preventing traversal."""
-        clean_name = os.path.basename(filename)
-        candidate = self.vault_dir / clean_name
-        if candidate.exists() and candidate.is_file():
+        if not filename or '/' in filename or '\\' in filename:
+            clean_name = os.path.basename(filename)
+        else:
+            clean_name = filename
+        if clean_name in ('', '.', '..'):
+            return None
+        candidate = (self.vault_dir / clean_name).resolve()
+        try:
+            vault_root = self.vault_dir.resolve()
+        except OSError:
+            return None
+        if candidate.parent == vault_root and candidate.exists() and candidate.is_file():
             return candidate
         return None
 

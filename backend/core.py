@@ -239,11 +239,23 @@ def get_installed_flatpaks() -> dict[str, str]:
 
 def _match_app_definition(app_name: str) -> Optional[dict]:
     name_clean = app_name.lower().strip()
+    if not name_clean:
+        return None
     for key, defn in KNOWN_APP_DEFINITIONS.items():
-        if key == name_clean or key in name_clean or name_clean in key:
+        if key == name_clean:
             return defn
         for proc in defn.get('process_names', []):
-            if proc.lower() in name_clean or name_clean in proc.lower():
+            if proc.lower() == name_clean:
+                return defn
+    if len(name_clean) < 3:
+        return None
+    tokens = set(re.findall(r'[a-z0-9]+', name_clean))
+    for key, defn in KNOWN_APP_DEFINITIONS.items():
+        if key in tokens or (len(key) >= 3 and key in name_clean):
+            return defn
+        for proc in defn.get('process_names', []):
+            pl = proc.lower()
+            if pl in tokens or (len(pl) >= 3 and pl in name_clean):
                 return defn
     return None
 
@@ -287,7 +299,15 @@ class FirewallCore:
                 if res.returncode == 0:
                     self.invalidate_cache()
                     return True, "Configuration successfully applied"
-                return False, (res.stderr or res.stdout or "Helper failed").strip()
+                err_msg = (res.stderr or res.stdout or "Helper failed").strip()
+                if res.stdout:
+                    try:
+                        parsed = json.loads(res.stdout.strip())
+                        if isinstance(parsed, dict) and parsed.get('message'):
+                            err_msg = str(parsed['message'])
+                    except Exception:
+                        pass
+                return False, err_msg
         except Exception as e:
             logger.debug(f"Structured helper path failed: {e}")
         return False, "Structured helper unavailable"
@@ -521,6 +541,12 @@ class FirewallCore:
     def set_default_zone(self, zone: str) -> bool:
         if not self.is_running():
             return False
+        if not self._is_valid_token(zone):
+            logger.error(f"Invalid zone name: {zone}")
+            return False
+        if self._can_use_helper():
+            ok, _ = self.execute_structured([{'action': 'set_default_zone', 'zone': zone}])
+            return ok
         try:
             if self._use_pkexec:
                 _pkexec_fw('--set-default-zone=' + zone)
@@ -610,7 +636,7 @@ class FirewallCore:
                     section = 'forward_ports'
                     val = sline.split(':', 1)[1].strip()
                     if val:
-                        settings['forward_ports'].append(val)
+                        settings['forward_ports'].append(re.sub(r':toaddr=$', '', val))
                 elif sline.startswith('source-ports:'):
                     section = 'source_ports'
                     for p in sline.split(':', 1)[1].strip().split():
@@ -622,8 +648,11 @@ class FirewallCore:
                     section = 'rich_rules'
                 elif sline.startswith('rule '):
                     settings['rich_rules'].append(sline)
-                elif section == 'forward_ports' and line.startswith(('\t', '  ')):
-                    settings['forward_ports'].append(sline)
+                elif section == 'forward_ports' and sline.startswith('port='):
+                    settings['forward_ports'].append(re.sub(r':toaddr=$', '', sline))
+                elif section == 'source_ports' and line.startswith(('\t', '  ')) and '/' in sline:
+                    for p in sline.split():
+                        settings['source_ports'].append(p)
         except Exception as e:
             logger.debug(f"Error parsing zone {zone} via list-all: {e}")
 
@@ -643,10 +672,37 @@ class FirewallCore:
 
     # ── Services ────────────────────────────────────────────────────
 
+    _TOKEN_RE = re.compile(r'^[A-Za-z0-9_.-]{1,64}$')
+    _PORT_RE = re.compile(r'^\d{1,5}(?:-\d{1,5})?$')
+    _PROTOS = {'tcp', 'udp', 'sctp', 'dccp'}
+
+    @classmethod
+    def _is_valid_token(cls, val: str) -> bool:
+        return bool(val and cls._TOKEN_RE.fullmatch(str(val)))
+
+    @classmethod
+    def _is_valid_port(cls, port: str) -> bool:
+        s = str(port).strip()
+        if not cls._PORT_RE.fullmatch(s):
+            return False
+        if '-' in s:
+            lo_s, hi_s = s.split('-', 1)
+            lo, hi = int(lo_s), int(hi_s)
+            return 1 <= lo <= hi <= 65535
+        return 1 <= int(s) <= 65535
+
     def get_available_services(self) -> list[str]:
         """Get all available service definitions."""
+        now = time.time()
+        with self._lock:
+            if 'available_services' in self._cache and (now - self._cache_time.get('available_services', 0)) < 60.0:
+                return list(self._cache['available_services'])
         try:
-            return sorted(_fw('--get-services').split())
+            svcs = sorted(_fw('--get-services').split())
+            with self._lock:
+                self._cache['available_services'] = list(svcs)
+                self._cache_time['available_services'] = now
+            return svcs
         except Exception:
             return []
 
@@ -672,7 +728,7 @@ class FirewallCore:
         return True
 
     def add_service(self, zone: str, service: str, permanent: bool = True) -> bool:
-        if not self.is_running():
+        if not self.is_running() or not self._is_valid_token(zone) or not self._is_valid_token(service):
             return False
         if self._can_use_helper():
             ok, _ = self.execute_structured([{'action': 'add_service', 'zone': zone, 'service': service, 'permanent': permanent}])
@@ -687,7 +743,7 @@ class FirewallCore:
             return False
 
     def remove_service(self, zone: str, service: str, permanent: bool = True) -> bool:
-        if not self.is_running():
+        if not self.is_running() or not self._is_valid_token(zone) or not self._is_valid_token(service):
             return False
         if self._can_use_helper():
             ok, _ = self.execute_structured([{'action': 'remove_service', 'zone': zone, 'service': service, 'permanent': permanent}])
@@ -707,7 +763,9 @@ class FirewallCore:
     # ── Ports ───────────────────────────────────────────────────────
 
     def add_port(self, zone: str, port: str, protocol: str = 'tcp', permanent: bool = True) -> bool:
-        if not self.is_running():
+        port = str(port).strip()
+        protocol = str(protocol).strip().lower()
+        if not self.is_running() or not self._is_valid_token(zone) or not self._is_valid_port(port) or protocol not in self._PROTOS:
             return False
         if self._can_use_helper():
             ok, _ = self.execute_structured([{'action': 'add_port', 'zone': zone, 'port': port, 'protocol': protocol, 'permanent': permanent}])
@@ -722,7 +780,9 @@ class FirewallCore:
             return False
 
     def remove_port(self, zone: str, port: str, protocol: str = 'tcp', permanent: bool = True) -> bool:
-        if not self.is_running():
+        port = str(port).strip()
+        protocol = str(protocol).strip().lower()
+        if not self.is_running() or not self._is_valid_token(zone) or not self._is_valid_port(port) or protocol not in self._PROTOS:
             return False
         if self._can_use_helper():
             ok, _ = self.execute_structured([{'action': 'remove_port', 'zone': zone, 'port': port, 'protocol': protocol, 'permanent': permanent}])
@@ -742,13 +802,14 @@ class FirewallCore:
     # ── Rich Rules ──────────────────────────────────────────────────
 
     def add_rich_rule(self, zone: str, rule: str, permanent: bool = True) -> bool:
-        if not self.is_running():
+        rule_clean = str(rule).strip()
+        if not self.is_running() or not self._is_valid_token(zone) or not rule_clean.startswith('rule ') or any(c in rule_clean for c in ('\n', '\r', '\x00')):
             return False
         if self._can_use_helper():
-            ok, _ = self.execute_structured([{'action': 'add_rich_rule', 'zone': zone, 'rule': rule, 'permanent': permanent}])
+            ok, _ = self.execute_structured([{'action': 'add_rich_rule', 'zone': zone, 'rule': rule_clean, 'permanent': permanent}])
             return ok
         try:
-            return self._exec_fw_action([f'--zone={zone}', f'--add-rich-rule={rule}'], permanent=permanent)
+            return self._exec_fw_action([f'--zone={zone}', f'--add-rich-rule={rule_clean}'], permanent=permanent)
         except PermissionError:
             logger.info("Add rich rule cancelled by user")
             return False
@@ -757,14 +818,15 @@ class FirewallCore:
             return False
 
     def remove_rich_rule(self, zone: str, rule: str, permanent: bool = True) -> bool:
-        if not self.is_running():
+        rule_clean = str(rule).strip()
+        if not self.is_running() or not self._is_valid_token(zone) or not rule_clean.startswith('rule ') or any(c in rule_clean for c in ('\n', '\r', '\x00')):
             return False
         if self._can_use_helper():
-            ok, _ = self.execute_structured([{'action': 'remove_rich_rule', 'zone': zone, 'rule': rule, 'permanent': permanent}])
+            ok, _ = self.execute_structured([{'action': 'remove_rich_rule', 'zone': zone, 'rule': rule_clean, 'permanent': permanent}])
             return ok
         try:
             return self._exec_fw_action(
-                [f'--zone={zone}', f'--remove-rich-rule={rule}'],
+                [f'--zone={zone}', f'--remove-rich-rule={rule_clean}'],
                 permanent=permanent, ignore_runtime_err=True
             )
         except PermissionError:
@@ -777,33 +839,48 @@ class FirewallCore:
     # ── IP Blocking ─────────────────────────────────────────────────
 
     @staticmethod
-    def _parse_ip_family(ip: str) -> Optional[str]:
-        """Validate an IP or CIDR string and return 'ipv4' or 'ipv6', or None if invalid."""
+    def _normalize_ip_or_cidr(ip: str) -> Optional[tuple[str, str]]:
+        """Validate and canonicalize an IP or CIDR string; return (canonical, family) or None."""
+        s = str(ip or '').strip()
+        if not s:
+            return None
         try:
-            obj = ipaddress.ip_address(ip)
-            return 'ipv6' if obj.version == 6 else 'ipv4'
+            obj = ipaddress.ip_address(s)
+            if isinstance(obj, ipaddress.IPv6Address) and obj.ipv4_mapped:
+                obj = obj.ipv4_mapped
+            return str(obj), ('ipv6' if obj.version == 6 else 'ipv4')
         except ValueError:
             try:
-                obj = ipaddress.ip_network(ip, strict=False)
-                return 'ipv6' if obj.version == 6 else 'ipv4'
+                net = ipaddress.ip_network(s, strict=False)
+                return str(net), ('ipv6' if net.version == 6 else 'ipv4')
             except ValueError:
                 return None
 
+    @staticmethod
+    def _parse_ip_family(ip: str) -> Optional[str]:
+        """Validate an IP or CIDR string and return 'ipv4' or 'ipv6', or None if invalid."""
+        res = FirewallCore._normalize_ip_or_cidr(ip)
+        return res[1] if res else None
+
     def block_ip(self, ip: str, zone: str = None) -> bool:
         """Block an IPv4/IPv6 address or CIDR (inbound and outbound) and terminate active sockets."""
-        family = self._parse_ip_family(ip)
-        if not family:
+        norm = self._normalize_ip_or_cidr(ip)
+        if not norm:
             logger.error(f"Invalid IP/CIDR: {ip}")
             return False
+        ip_canon, family = norm
 
         target_zone = zone or self.get_default_zone()
+        if not self._is_valid_token(target_zone):
+            logger.error(f"Invalid zone: {target_zone}")
+            return False
         if self._can_use_helper():
-            ok, _ = self.execute_structured([{'action': 'block_ip', 'zone': target_zone, 'ip': ip}])
+            ok, _ = self.execute_structured([{'action': 'block_ip', 'zone': target_zone, 'ip': ip_canon}])
             return ok
         q_zone = shlex.quote(target_zone)
-        q_ip = shlex.quote(ip)
-        src_rule = shlex.quote(f'rule family="{family}" source address="{ip}" reject')
-        dst_rule = shlex.quote(f'rule family="{family}" destination address="{ip}" reject')
+        q_ip = shlex.quote(ip_canon)
+        src_rule = shlex.quote(f'rule family="{family}" source address="{ip_canon}" reject')
+        dst_rule = shlex.quote(f'rule family="{family}" destination address="{ip_canon}" reject')
         commands = [
             f'ss -K dst {q_ip} 2>/dev/null || true',
             f'firewall-cmd --zone={q_zone} --add-rich-rule={src_rule} 2>/dev/null || true',
@@ -819,15 +896,23 @@ class FirewallCore:
         return ok
 
     def unblock_ip(self, ip: str, zone: str = None) -> bool:
-        family = self._parse_ip_family(ip) or 'ipv4'
+        norm = self._normalize_ip_or_cidr(ip)
+        if not norm:
+            logger.error(f"Invalid IP/CIDR: {ip}")
+            return False
+        ip_canon, family = norm
+
         target_zone = zone or self.get_default_zone()
+        if not self._is_valid_token(target_zone):
+            logger.error(f"Invalid zone: {target_zone}")
+            return False
         if self._can_use_helper():
-            ok, _ = self.execute_structured([{'action': 'block_ip', 'zone': target_zone, 'ip': ip}])
+            ok, _ = self.execute_structured([{'action': 'unblock_ip', 'zone': target_zone, 'ip': ip_canon}])
             return ok
         q_zone = shlex.quote(target_zone)
-        q_ip = shlex.quote(ip)
-        src_rule = shlex.quote(f'rule family="{family}" source address="{ip}" reject')
-        dst_rule = shlex.quote(f'rule family="{family}" destination address="{ip}" reject')
+        q_ip = shlex.quote(ip_canon)
+        src_rule = shlex.quote(f'rule family="{family}" source address="{ip_canon}" reject')
+        dst_rule = shlex.quote(f'rule family="{family}" destination address="{ip_canon}" reject')
         commands = [
             f'firewall-cmd --zone={q_zone} --remove-rich-rule={src_rule} 2>/dev/null || true',
             f'firewall-cmd --permanent --zone={q_zone} --remove-rich-rule={src_rule} 2>/dev/null || true',
@@ -846,8 +931,8 @@ class FirewallCore:
         target_zone = zone or self.get_default_zone()
         settings = self.get_zone_settings(target_zone)
         blocked = set()
-        pattern_src = re.compile(r'source address="([^"]+)".*(?:reject|drop)')
-        pattern_dst = re.compile(r'destination address="([^"]+)".*(?:reject|drop)')
+        pattern_src = re.compile(r'\bsource\s+address="([^"]+)".*(?:reject|drop)')
+        pattern_dst = re.compile(r'\bdestination\s+address="([^"]+)".*(?:reject|drop)')
         for rule in settings.get('rich_rules', []):
             m = pattern_src.search(rule) or pattern_dst.search(rule)
             if m:
@@ -860,6 +945,41 @@ class FirewallCore:
         'init.scope', 'systemd-', 'dbus', 'NetworkManager', 'polkit',
         'firewalld', 'session-', 'user@', 'graphical-session', 'wayland',
     )
+
+    @classmethod
+    def _is_protected_unit_or_slice(cls, unit_name: str) -> bool:
+        if not unit_name:
+            return True
+        if unit_name in ('user.slice', 'system.slice', 'app.slice', 'background.slice', 'session.slice'):
+            return True
+        if unit_name.startswith('user-') and unit_name.endswith('.slice'):
+            return True
+        if any(unit_name.startswith(p) for p in cls._PROTECTED_UNITS):
+            return True
+        return False
+
+    @staticmethod
+    def _format_iptables_port(port: str) -> str:
+        return str(port).strip().replace('-', ':')
+
+    @staticmethod
+    def _ss_kill_port_cmds(port: str) -> list[str]:
+        s = str(port).strip()
+        if '-' in s:
+            try:
+                lo_s, hi_s = s.split('-', 1)
+                lo, hi = int(lo_s), int(hi_s)
+                return [
+                    f'ss -K "sport >= :{lo} and sport <= :{hi}" 2>/dev/null || true',
+                    f'ss -K "dport >= :{lo} and dport <= :{hi}" 2>/dev/null || true',
+                ]
+            except ValueError:
+                return []
+        q_port = shlex.quote(s)
+        return [
+            f'ss -K sport = :{q_port} 2>/dev/null || true',
+            f'ss -K dport = :{q_port} 2>/dev/null || true',
+        ]
 
     @staticmethod
     def _proc_matches_targets(pname: str, pexe: str, pcmd: str, target_names: set[str]) -> bool:
@@ -882,31 +1002,36 @@ class FirewallCore:
             for pn in defn.get('process_names', []):
                 target_names.add(pn.lower())
 
-        all_pids = set(initial_pids or [])
-        matched_procs = []
+        own_pid = os.getpid()
+        all_pids = {p for p in (initial_pids or []) if p and p != own_pid}
+        matched_by_pid = {}
         try:
             import psutil
             for p in psutil.process_iter(['pid', 'name', 'cmdline', 'exe']):
                 try:
+                    pid = p.info.get('pid')
+                    if not pid or pid == own_pid:
+                        continue
                     pname = (p.info.get('name') or '').lower()
                     pexe = (p.info.get('exe') or '').lower()
                     pcmd = ' '.join(p.info.get('cmdline') or []).lower()
                     if self._proc_matches_targets(pname, pexe, pcmd, target_names):
-                        all_pids.add(p.info['pid'])
-                        matched_procs.append(p)
+                        all_pids.add(pid)
+                        matched_by_pid[pid] = p
                 except Exception:
                     pass
 
-            for p in list(matched_procs):
+            for p in list(matched_by_pid.values()):
                 try:
                     for child in p.children(recursive=True):
-                        all_pids.add(child.pid)
-                        matched_procs.append(child)
+                        if child.pid != own_pid:
+                            all_pids.add(child.pid)
+                            matched_by_pid.setdefault(child.pid, child)
                 except Exception:
                     pass
         except Exception as e:
             logger.debug(f"Error enumerating app processes for {app_name}: {e}")
-        return all_pids, matched_procs
+        return all_pids, list(matched_by_pid.values())
 
     def _collect_cgroup_commands(self, all_pids: set[int], block: bool) -> list[str]:
         """Build iptables cgroup and systemd IPAddressDeny commands for a set of PIDs."""
@@ -914,6 +1039,8 @@ class FirewallCore:
         seen_cg_paths = set()
         seen_units = set()
         for pid in all_pids:
+            if not pid or pid == os.getpid():
+                continue
             try:
                 cg_file = f'/proc/{pid}/cgroup'
                 if not os.path.exists(cg_file):
@@ -925,7 +1052,11 @@ class FirewallCore:
                     if len(parts) < 3:
                         continue
                     cg_path = parts[2].strip('/')
-                    if cg_path and cg_path not in seen_cg_paths:
+                    unit_name = os.path.basename(cg_path) if cg_path else ''
+                    if not cg_path or self._is_protected_unit_or_slice(unit_name):
+                        continue
+
+                    if cg_path not in seen_cg_paths and (unit_name.endswith('.scope') or unit_name.endswith('.service')):
                         seen_cg_paths.add(cg_path)
                         q_cg = shlex.quote(cg_path)
                         if block:
@@ -935,12 +1066,9 @@ class FirewallCore:
                             commands.append(f'iptables -D OUTPUT -m cgroup --path {q_cg} -j REJECT 2>/dev/null || true')
                             commands.append(f'iptables -D INPUT -m cgroup --path {q_cg} -j REJECT 2>/dev/null || true')
 
-                    unit_name = os.path.basename(cg_path)
                     if (
-                        unit_name
-                        and (unit_name.endswith('.scope') or unit_name.endswith('.service'))
+                        (unit_name.endswith('.scope') or unit_name.endswith('.service'))
                         and unit_name not in seen_units
-                        and not any(unit_name.startswith(p) for p in self._PROTECTED_UNITS)
                     ):
                         seen_units.add(unit_name)
                         q_unit = shlex.quote(unit_name)
@@ -1018,15 +1146,14 @@ class FirewallCore:
             commands.append(f'firewall-cmd --permanent --zone={q_zone} --remove-service={q_svc} 2>/dev/null || true')
 
         for port, proto in ports_to_reject:
-            q_pp = shlex.quote(f'{port}/{proto}')
             rich = shlex.quote(f'rule port port="{port}" protocol="{proto}" reject')
             commands.append(f'firewall-cmd --zone={q_zone} --add-rich-rule={rich} 2>/dev/null || true')
             commands.append(f'firewall-cmd --permanent --zone={q_zone} --add-rich-rule={rich} 2>/dev/null || true')
             if str(port) not in ('80', '443', '53', '22', '123', '67', '68', '5353'):
-                commands.append(f'firewall-cmd --direct --add-rule ipv4 filter OUTPUT 0 -p {shlex.quote(proto)} --dport {shlex.quote(str(port))} -j REJECT 2>/dev/null || true')
-                commands.append(f'firewall-cmd --direct --add-rule ipv4 filter INPUT 0 -p {shlex.quote(proto)} --dport {shlex.quote(str(port))} -j REJECT 2>/dev/null || true')
-            commands.append(f'ss -K sport = :{shlex.quote(str(port))} 2>/dev/null || true')
-            commands.append(f'ss -K dport = :{shlex.quote(str(port))} 2>/dev/null || true')
+                ipt_port = shlex.quote(self._format_iptables_port(str(port)))
+                commands.append(f'firewall-cmd --direct --add-rule ipv4 filter OUTPUT 0 -p {shlex.quote(proto)} --dport {ipt_port} -j REJECT 2>/dev/null || true')
+                commands.append(f'firewall-cmd --direct --add-rule ipv4 filter INPUT 0 -p {shlex.quote(proto)} --dport {ipt_port} -j REJECT 2>/dev/null || true')
+            commands.extend(self._ss_kill_port_cmds(str(port)))
 
         for ip in active_remote_ips:
             family = self._parse_ip_family(ip) or 'ipv4'
@@ -1056,12 +1183,10 @@ class FirewallCore:
         for fid in flatpak_ids:
             try:
                 subprocess.run(['flatpak', 'override', '--user', '--share=network', fid], capture_output=True, timeout=2.0)
-                subprocess.run(['flatpak', 'override', '--user', '--reset', fid], capture_output=True, timeout=2.0)
             except Exception:
                 pass
             q_fid = shlex.quote(fid)
             commands.append(f'flatpak override --system --share=network {q_fid} 2>/dev/null || true')
-            commands.append(f'flatpak override --system --reset {q_fid} 2>/dev/null || true')
 
         all_pids, _ = self._discover_app_processes(app_name, defn, pids)
         commands.extend(self._collect_cgroup_commands(all_pids, block=False))
@@ -1093,7 +1218,7 @@ class FirewallCore:
 
         for port, proto in ports_to_unblock:
             q_proto = shlex.quote(proto)
-            q_port = shlex.quote(str(port))
+            q_port = shlex.quote(self._format_iptables_port(str(port)))
             commands.append(f'firewall-cmd --direct --remove-rule ipv4 filter OUTPUT 0 -p {q_proto} --dport {q_port} -j REJECT 2>/dev/null || true')
             commands.append(f'firewall-cmd --direct --remove-rule ipv4 filter INPUT 0 -p {q_proto} --dport {q_port} -j REJECT 2>/dev/null || true')
 
@@ -1122,7 +1247,7 @@ class FirewallCore:
                 commands.append(f'firewall-cmd --permanent --zone={q_z} --remove-port={q_pp} 2>/dev/null || true')
                 commands.append(f'firewall-cmd --zone={q_z} --add-rich-rule={rich} 2>/dev/null || true')
                 commands.append(f'firewall-cmd --permanent --zone={q_z} --add-rich-rule={rich} 2>/dev/null || true')
-                commands.append(f'ss -K sport = :{shlex.quote(str(port))} 2>/dev/null || true')
+                commands.extend(self._ss_kill_port_cmds(str(port)))
         return self.execute_batch(commands)
 
     def unblock_service(self, service_name: str, zone: str = None, ports: list = None) -> tuple[bool, str]:
@@ -1138,7 +1263,7 @@ class FirewallCore:
             for port, proto in ports:
                 q_pp = shlex.quote(f'{port}/{proto}')
                 q_proto = shlex.quote(proto)
-                q_port = shlex.quote(str(port))
+                q_port = shlex.quote(self._format_iptables_port(str(port)))
                 rich = shlex.quote(f'rule port port="{port}" protocol="{proto}" reject')
                 commands.append(f'firewall-cmd --zone={q_z} --remove-rich-rule={rich} 2>/dev/null || true')
                 commands.append(f'firewall-cmd --permanent --zone={q_z} --remove-rich-rule={rich} 2>/dev/null || true')
@@ -1161,8 +1286,23 @@ class FirewallCore:
 
     def add_forward_port(self, zone: str, port: str, protocol: str,
                          to_port: str, to_addr: str = '') -> bool:
-        if not self.is_running():
+        port = str(port).strip()
+        to_port = str(to_port).strip()
+        protocol = str(protocol).strip().lower()
+        to_addr = str(to_addr).strip()
+        if (
+            not self.is_running()
+            or not self._is_valid_token(zone)
+            or not self._is_valid_port(port)
+            or not self._is_valid_port(to_port)
+            or protocol not in self._PROTOS
+        ):
             return False
+        if to_addr:
+            try:
+                ipaddress.ip_address(to_addr)
+            except ValueError:
+                return False
         fwd = f'port={port}:proto={protocol}:toport={to_port}'
         if to_addr:
             fwd += f':toaddr={to_addr}'
@@ -1177,7 +1317,7 @@ class FirewallCore:
     # ── Masquerade (NAT) ────────────────────────────────────────────
 
     def enable_masquerade(self, zone: str) -> bool:
-        if not self.is_running():
+        if not self.is_running() or not self._is_valid_token(zone):
             return False
         if self._can_use_helper():
             ok, _ = self.execute_structured([{'action': 'add_masquerade', 'zone': zone, 'permanent': True}])
@@ -1192,7 +1332,7 @@ class FirewallCore:
             return False
 
     def disable_masquerade(self, zone: str) -> bool:
-        if not self.is_running():
+        if not self.is_running() or not self._is_valid_token(zone):
             return False
         if self._can_use_helper():
             ok, _ = self.execute_structured([{'action': 'remove_masquerade', 'zone': zone, 'permanent': True}])
@@ -1270,7 +1410,7 @@ class FirewallCore:
             return []
 
     def add_icmp_block(self, zone: str, icmp_type: str) -> bool:
-        if not self.is_running():
+        if not self.is_running() or not self._is_valid_token(zone) or not self._is_valid_token(icmp_type):
             return False
         if self._can_use_helper():
             ok, _ = self.execute_structured([{'action': 'add_icmp_block', 'zone': zone, 'icmp_type': icmp_type, 'permanent': True}])
@@ -1288,6 +1428,8 @@ class FirewallCore:
 
     def enable_logging(self, zone: str, level: str = 'all') -> bool:
         """Enable logging for denied packets."""
+        if not self._is_valid_token(zone):
+            return False
         rule = f'rule log prefix="VitoriusFW_{zone}_DENY " level="warning" limit value="5/m" drop'
         return self.add_rich_rule(zone, rule)
 
@@ -1335,7 +1477,7 @@ class FirewallCore:
         """Export all zone configurations to a JSON file."""
         try:
             export_data = {
-                'version': '3.0',
+                'version': '3.4',
                 'codename': 'GEOS',
                 'default_zone': self.get_default_zone(),
                 'zones': {}
@@ -1361,7 +1503,7 @@ class FirewallCore:
             with open(filepath, 'r', encoding='utf-8') as f:
                 data = json.load(f)
 
-            if data.get('version') not in ('1.0', '1.1', '1.11', '1.24', '1.30', '2.0', '3.0'):
+            if data.get('version') not in ('1.0', '1.1', '1.11', '1.24', '1.30', '2.0', '3.0', '3.0.0', '3.4', '3.4.0'):
                 return False, 'Unsupported export version'
 
             commands = []
@@ -1370,23 +1512,52 @@ class FirewallCore:
             if default_zone and default_zone in valid_zones:
                 commands.append(f'firewall-cmd --set-default-zone={shlex.quote(default_zone)}')
             for zone_name, zone_data in data.get('zones', {}).items():
-                if zone_name not in valid_zones:
+                if zone_name not in valid_zones or not isinstance(zone_data, dict):
                     continue
                 q_z = shlex.quote(zone_name)
+
+                # Clear current rules in the restored zone so restore reflects the snapshot cleanly
+                cur = self.get_zone_settings(zone_name)
+                for old_svc in cur.get('services', []):
+                    commands.append(f'firewall-cmd --permanent --zone={q_z} --remove-service={shlex.quote(old_svc)} 2>/dev/null || true')
+                for old_p in cur.get('ports', []):
+                    op = f"{old_p.get('port', '')}/{old_p.get('protocol', 'tcp')}"
+                    commands.append(f'firewall-cmd --permanent --zone={q_z} --remove-port={shlex.quote(op)} 2>/dev/null || true')
+                for old_icmp in cur.get('icmp_blocks', []):
+                    commands.append(f'firewall-cmd --permanent --zone={q_z} --remove-icmp-block={shlex.quote(old_icmp)} 2>/dev/null || true')
+                for old_fwd in cur.get('forward_ports', []):
+                    commands.append(f'firewall-cmd --permanent --zone={q_z} --remove-forward-port={shlex.quote(old_fwd)} 2>/dev/null || true')
+                for old_rule in cur.get('rich_rules', []):
+                    commands.append(f'firewall-cmd --permanent --zone={q_z} --remove-rich-rule={shlex.quote(old_rule)} 2>/dev/null || true')
+
                 for svc in zone_data.get('services', []):
-                    commands.append(f'firewall-cmd --permanent --zone={q_z} --add-service={shlex.quote(svc)}')
+                    if self._is_valid_token(svc):
+                        commands.append(f'firewall-cmd --permanent --zone={q_z} --add-service={shlex.quote(svc)}')
                 for port_info in zone_data.get('ports', []):
-                    port = port_info['port']
-                    proto = port_info.get('protocol', 'tcp')
-                    commands.append(f'firewall-cmd --permanent --zone={q_z} --add-port={shlex.quote(f"{port}/{proto}")}')
+                    if isinstance(port_info, str) and '/' in port_info:
+                        port, proto = port_info.split('/', 1)
+                    elif isinstance(port_info, dict):
+                        port = str(port_info.get('port', ''))
+                        proto = str(port_info.get('protocol', 'tcp'))
+                    else:
+                        continue
+                    if self._is_valid_port(port) and proto.lower() in self._PROTOS:
+                        commands.append(f'firewall-cmd --permanent --zone={q_z} --add-port={shlex.quote(f"{port}/{proto.lower()}")}')
                 for icmp in zone_data.get('icmp_blocks', []):
-                    commands.append(f'firewall-cmd --permanent --zone={q_z} --add-icmp-block={shlex.quote(icmp)}')
+                    if self._is_valid_token(icmp):
+                        commands.append(f'firewall-cmd --permanent --zone={q_z} --add-icmp-block={shlex.quote(icmp)}')
                 for fwd in zone_data.get('forward_ports', []):
-                    commands.append(f'firewall-cmd --permanent --zone={q_z} --add-forward-port={shlex.quote(fwd)}')
+                    clean_fwd = re.sub(r':toaddr=$', '', str(fwd).strip())
+                    if clean_fwd:
+                        commands.append(f'firewall-cmd --permanent --zone={q_z} --add-forward-port={shlex.quote(clean_fwd)}')
                 if zone_data.get('masquerade'):
                     commands.append(f'firewall-cmd --permanent --zone={q_z} --add-masquerade')
+                elif 'masquerade' in zone_data:
+                    commands.append(f'firewall-cmd --permanent --zone={q_z} --remove-masquerade 2>/dev/null || true')
                 for rule in zone_data.get('rich_rules', []):
-                    commands.append(f'firewall-cmd --permanent --zone={q_z} --add-rich-rule={shlex.quote(rule)}')
+                    r_clean = str(rule).strip()
+                    if r_clean.startswith('rule ') and not any(c in r_clean for c in ('\n', '\r', '\x00')):
+                        commands.append(f'firewall-cmd --permanent --zone={q_z} --add-rich-rule={shlex.quote(r_clean)}')
 
             if commands:
                 commands.append('firewall-cmd --reload')
@@ -1430,8 +1601,14 @@ class FirewallCore:
         total_ports = len(zone_settings.get('ports', []))
         total_services = len(zone_settings.get('services', []))
 
-        pattern = re.compile(r'source address="([^"]+)".*(?:reject|drop)')
-        blocked_count = sum(1 for r in zone_settings.get('rich_rules', []) if pattern.search(r))
+        pattern_src = re.compile(r'\bsource\s+address="([^"]+)".*(?:reject|drop)')
+        pattern_dst = re.compile(r'\bdestination\s+address="([^"]+)".*(?:reject|drop)')
+        blocked_set = set()
+        for r in zone_settings.get('rich_rules', []):
+            m = pattern_src.search(r) or pattern_dst.search(r)
+            if m:
+                blocked_set.add(m.group(1))
+        blocked_count = len(blocked_set)
 
         summary = {
             'running': self.is_running(),

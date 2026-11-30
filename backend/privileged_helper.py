@@ -20,12 +20,31 @@ _IPSET_RE = re.compile(r'^vfw_geo_[A-Z]{2}$')
 
 
 def _validate_ip(val: str) -> str:
+    s = str(val).strip()
     try:
-        ipaddress.ip_address(val)
-        return val
+        addr = ipaddress.ip_address(s)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            return str(addr.ipv4_mapped)
+        return str(addr)
     except ValueError:
-        ipaddress.ip_network(val, strict=False)
-        return val
+        net = ipaddress.ip_network(s, strict=False)
+        return str(net)
+
+
+def _validate_port(val: str) -> str:
+    s = str(val).strip()
+    if not _PORT_RE.fullmatch(s):
+        raise ValueError(f'Invalid port specification: {val}')
+    if '-' in s:
+        lo_s, hi_s = s.split('-', 1)
+        lo, hi = int(lo_s), int(hi_s)
+        if not (1 <= lo <= hi <= 65535):
+            raise ValueError(f'Invalid port range: {val}')
+    else:
+        p = int(s)
+        if not (1 <= p <= 65535):
+            raise ValueError(f'Invalid port number: {val}')
+    return s
 
 
 def build_argv_for_op(op: dict) -> list[tuple[list[str], bool]]:
@@ -61,8 +80,9 @@ def build_argv_for_op(op: dict) -> list[tuple[list[str], bool]]:
         if op.get('permanent', True):
             cmds.append((['firewall-cmd', '--permanent', f'--zone={zone}', f'{flag}={svc}'], False))
     elif action in ('add_port', 'remove_port'):
-        zone, port, proto = op['zone'], str(op['port']), op.get('protocol', 'tcp')
-        if not _ZONE_RE.fullmatch(zone) or not _PORT_RE.fullmatch(port) or proto not in _PROTO_SET:
+        zone, proto = op['zone'], op.get('protocol', 'tcp')
+        port = _validate_port(str(op['port']))
+        if not _ZONE_RE.fullmatch(zone) or proto not in _PROTO_SET:
             raise ValueError('Invalid port specification')
         flag = '--add-port' if action == 'add_port' else '--remove-port'
         be = (action == 'remove_port')
@@ -71,7 +91,7 @@ def build_argv_for_op(op: dict) -> list[tuple[list[str], bool]]:
             cmds.append((['firewall-cmd', '--permanent', f'--zone={zone}', f'{flag}={port}/{proto}'], False))
     elif action in ('add_rich_rule', 'remove_rich_rule'):
         zone, rule = op['zone'], str(op['rule']).strip()
-        if not _ZONE_RE.fullmatch(zone) or not rule.startswith('rule ') or '\n' in rule or '\x00' in rule:
+        if not _ZONE_RE.fullmatch(zone) or not rule.startswith('rule ') or '\n' in rule or '\r' in rule or '\x00' in rule:
             raise ValueError('Invalid rich rule')
         flag = '--add-rich-rule' if action == 'add_rich_rule' else '--remove-rich-rule'
         be = (action == 'remove_rich_rule')
@@ -148,7 +168,12 @@ def execute_operations(payload: dict) -> tuple[bool, str]:
         cmds = build_argv_for_op(op)
         op_ignore = bool(op.get('ignore_errors', False))
         for argv, best_effort in cmds:
-            res = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+            try:
+                res = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+            except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+                if best_effort or op_ignore:
+                    continue
+                return False, f'Command failed ({argv[0]}): {e}'
             if res.returncode != 0 and not (best_effort or op_ignore):
                 return False, (res.stderr or res.stdout or f'Command failed: {argv[0]}').strip()
     return True, 'OK'

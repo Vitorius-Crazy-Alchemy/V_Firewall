@@ -5,6 +5,7 @@ on demand, transforming any unallocated port into an active deception tripwire.
 """
 
 import asyncio
+import os
 import struct
 import logging
 from backend.honeypot.decoys.base import BaseDecoy
@@ -152,7 +153,7 @@ class LiquidProtocolDecoy(BaseDecoy):
         sec_choice = await reader.read(1)
         if sec_choice:
             # Send 16-byte random challenge
-            challenge = b'\x42' * 16
+            challenge = os.urandom(16)
             writer.write(challenge)
             await writer.drain()
 

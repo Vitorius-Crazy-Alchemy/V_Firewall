@@ -62,18 +62,17 @@ class SmbDecoy(BaseDecoy):
         if is_smb2:
             try:
                 # SMB2 Header (64 bytes)
-                # Protocol ID: \xfeSMB, StructureSize: 64, CreditCharge: 0, Status: SUCCESS (0)
-                # Command: NEGOTIATE (0), Credits: 1, Flags: Response (0x01)
+                # ProtocolId (4), StructureSize (64), CreditCharge (0), Status (0),
+                # Command (0=NEGOTIATE), CreditResponse (1), Flags (1=Response), NextCommand (0),
+                # MessageId (0), Reserved (0), TreeId (0), SessionId (0), Signature (16B)
                 smb2_hdr = struct.pack(
-                    '<4sHHIIHHIQQ16s',
-                    b'\xfeSMB', 64, 0, 0, 0, 1, 0x00000001, 0, 0, 0, b'\x00' * 16
+                    '<4sHHIHHIIQIIQ16s',
+                    b'\xfeSMB', 64, 0, 0, 0, 1, 0x00000001, 0, 0, 0, 0, 0, b'\x00' * 16
                 )
                 # Negotiate Response Body (65 bytes)
-                # StructureSize: 65, SecurityMode: 0x01 (signing enabled), DialectRevision: 0x0210
-                # ServerGuid: 16 random bytes
                 neg_body = struct.pack(
-                    '<HH16sII16sII',
-                    65, 0x01, b'\x00' * 16, 0x0210, 0, b'\x12' * 16, 0, 0
+                    '<HHHH16sIIIIQQHHIB',
+                    65, 0x01, 0x0210, 0, b'\x12' * 16, 0, 8388608, 8388608, 8388608, 0, 0, 128, 0, 0, 0
                 )
                 total_len = len(smb2_hdr) + len(neg_body)
                 netbios_resp = struct.pack('>I', total_len)

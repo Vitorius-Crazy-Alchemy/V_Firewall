@@ -17,7 +17,7 @@ SSH_BANNER = b"SSH-2.0-OpenSSH_9.6p1 Fedora-2024\r\n"
 class SshDecoy(BaseDecoy):
     """Synthetic SSH decoy protocol handler."""
 
-    def __init__(self, quarantine_engine, internal_port: int = 12022, external_port: int = 22):
+    def __init__(self, quarantine_engine, internal_port: int = 12022, external_port: int = 22, morpher=None):
         super().__init__(
             name='SSH',
             internal_port=internal_port,
@@ -25,6 +25,7 @@ class SshDecoy(BaseDecoy):
             quarantine_engine=quarantine_engine,
             timeout_sec=15.0
         )
+        self.morpher = morpher
 
     async def handle_connection(
         self,
@@ -34,7 +35,11 @@ class SshDecoy(BaseDecoy):
         client_port: int
     ):
         # 1. Send OpenSSH Server Banner
-        writer.write(SSH_BANNER)
+        banner_bytes = (
+            f"{self.morpher.get_banner('ssh')}\r\n".encode('utf-8')
+            if self.morpher else SSH_BANNER
+        )
+        writer.write(banner_bytes)
         await writer.drain()
 
         # 2. Read Client SSH Banner (up to 255 bytes terminated by newline)

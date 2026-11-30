@@ -4,6 +4,7 @@ Validates port safety against legitimate system daemons, preventing collisions,
 and orchestrates kernel-level packet redirection via firewalld / nftables.
 """
 
+import shlex
 import subprocess
 import logging
 from typing import Optional
@@ -24,28 +25,46 @@ class HoneypotArbiter:
         Verify that NO legitimate local daemon or user app is listening on target port.
         Returns (is_in_use, service_name).
         """
-        # 1. Check ServiceAppScanner cached inventory
+        proto_l = proto.lower()
+        # 1. Check ServiceAppScanner cached inventory (supports port ranges too)
         if self.scanner:
             for item in self.scanner.get_cached_items():
                 if item.is_running:
                     for p_str, p_proto in item.ports:
-                        if p_proto.lower() == proto.lower() and p_str == str(port):
+                        if p_proto.lower() != proto_l:
+                            continue
+                        ps = str(p_str).strip()
+                        if '-' in ps:
+                            try:
+                                lo, hi = (int(x) for x in ps.split('-', 1))
+                                if lo <= port <= hi:
+                                    return True, item.name
+                            except ValueError:
+                                pass
+                        elif ps == str(port):
                             return True, item.name
 
         # 2. Check /proc/net and active connections from NetworkMonitor
         if self.monitor:
             for conn in self.monitor.get_cached_connections():
-                if conn.state == 'LISTEN' and conn.local_port == port:
+                conn_proto = getattr(conn, 'protocol', '').lower()
+                if not conn_proto.startswith(proto_l):
+                    continue
+                is_listening = (
+                    (proto_l == 'tcp' and conn.state == 'LISTEN')
+                    or (proto_l == 'udp' and conn.state in ('LISTEN', 'ACTIVE', 'NONE') and not getattr(conn, 'remote_port', 0))
+                )
+                if is_listening and conn.local_port == port:
                     return True, conn.program or "Listening Process"
 
-        # 3. Direct socket audit using 'ss -Htlun'
+        # 3. Direct socket audit using 'ss' filtered by protocol
         try:
+            ss_flag = '-Huln' if proto_l == 'udp' else '-Htln'
             res = subprocess.run(
-                ['ss', '-Htlun', f'sport = :{port}'],
+                ['ss', ss_flag, f'sport = :{int(port)}'],
                 capture_output=True, text=True, timeout=1.0
             )
             out = res.stdout.strip()
-            # If a process is actively listening on this external port, report clash
             if out:
                 return True, "Active System Listener"
         except Exception:
@@ -56,10 +75,13 @@ class HoneypotArbiter:
     def build_redirection_commands(self, active_decoys: list[dict], zone: str) -> list[str]:
         """Build batched firewall-cmd commands to redirect external ports to internal decoy ports."""
         commands = []
+        q_zone = shlex.quote(zone)
         for decoy in active_decoys:
-            ext_port = decoy['external_port']
-            int_port = decoy['internal_port']
-            proto = decoy.get('proto', 'tcp')
+            ext_port = int(decoy['external_port'])
+            int_port = int(decoy['internal_port'])
+            proto = str(decoy.get('proto', 'tcp')).lower()
+            if proto not in ('tcp', 'udp'):
+                proto = 'tcp'
 
             # Ensure collision check passes
             in_use, svc = self.is_port_in_use_by_system(ext_port, proto)
@@ -68,29 +90,34 @@ class HoneypotArbiter:
                 continue
 
             # Open external port
-            commands.append(f'firewall-cmd --zone="{zone}" --add-port="{ext_port}/{proto}" 2>/dev/null || true')
-            commands.append(f'firewall-cmd --permanent --zone="{zone}" --add-port="{ext_port}/{proto}" 2>/dev/null || true')
+            q_pp = shlex.quote(f"{ext_port}/{proto}")
+            commands.append(f'firewall-cmd --zone={q_zone} --add-port={q_pp} 2>/dev/null || true')
+            commands.append(f'firewall-cmd --permanent --zone={q_zone} --add-port={q_pp} 2>/dev/null || true')
 
             # Forward external port to unprivileged internal listener
-            fwd = f'port={ext_port}:proto={proto}:toport={int_port}'
-            commands.append(f'firewall-cmd --zone="{zone}" --add-forward-port="{fwd}" 2>/dev/null || true')
-            commands.append(f'firewall-cmd --permanent --zone="{zone}" --add-forward-port="{fwd}" 2>/dev/null || true')
+            q_fwd = shlex.quote(f'port={ext_port}:proto={proto}:toport={int_port}')
+            commands.append(f'firewall-cmd --zone={q_zone} --add-forward-port={q_fwd} 2>/dev/null || true')
+            commands.append(f'firewall-cmd --permanent --zone={q_zone} --add-forward-port={q_fwd} 2>/dev/null || true')
 
         return commands
 
     def build_teardown_commands(self, active_decoys: list[dict], zone: str) -> list[str]:
         """Build batched firewall-cmd commands to remove port redirections and close decoy ports."""
         commands = []
+        q_zone = shlex.quote(zone)
         for decoy in active_decoys:
-            ext_port = decoy['external_port']
-            int_port = decoy['internal_port']
-            proto = decoy.get('proto', 'tcp')
-            fwd = f'port={ext_port}:proto={proto}:toport={int_port}'
+            ext_port = int(decoy['external_port'])
+            int_port = int(decoy['internal_port'])
+            proto = str(decoy.get('proto', 'tcp')).lower()
+            if proto not in ('tcp', 'udp'):
+                proto = 'tcp'
+            q_fwd = shlex.quote(f'port={ext_port}:proto={proto}:toport={int_port}')
+            q_pp = shlex.quote(f'{ext_port}/{proto}')
 
-            commands.append(f'firewall-cmd --zone="{zone}" --remove-forward-port="{fwd}" 2>/dev/null || true')
-            commands.append(f'firewall-cmd --permanent --zone="{zone}" --remove-forward-port="{fwd}" 2>/dev/null || true')
-            commands.append(f'firewall-cmd --zone="{zone}" --remove-port="{ext_port}/{proto}" 2>/dev/null || true')
-            commands.append(f'firewall-cmd --permanent --zone="{zone}" --remove-port="{ext_port}/{proto}" 2>/dev/null || true')
+            commands.append(f'firewall-cmd --zone={q_zone} --remove-forward-port={q_fwd} 2>/dev/null || true')
+            commands.append(f'firewall-cmd --permanent --zone={q_zone} --remove-forward-port={q_fwd} 2>/dev/null || true')
+            commands.append(f'firewall-cmd --zone={q_zone} --remove-port={q_pp} 2>/dev/null || true')
+            commands.append(f'firewall-cmd --permanent --zone={q_zone} --remove-port={q_pp} 2>/dev/null || true')
 
         return commands
 

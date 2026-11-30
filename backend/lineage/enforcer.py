@@ -72,13 +72,15 @@ class LineageEnforcer:
             return False
         try:
             addr = ipaddress.ip_address(ip_str)
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+                addr = addr.ipv4_mapped
             return not (addr.is_loopback or addr.is_unspecified)
         except ValueError:
             return False
 
     def _prune_seen(self, now: float):
-        if len(self._seen_events) > self._max_seen:
-            cutoff = now - 300.0
+        if len(self._seen_events) > 512:
+            cutoff = now - 3600.0
             self._seen_events = {k: ts for k, ts in self._seen_events.items() if ts >= cutoff}
             if len(self._seen_events) > self._max_seen:
                 # Keep newest half

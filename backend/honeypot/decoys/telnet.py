@@ -11,7 +11,7 @@ from backend.honeypot.decoys.base import BaseDecoy
 
 logger = logging.getLogger('vitorius.honeypot.telnet')
 
-_TELNET_IAC_RE = re.compile(rb'\xff[\xfb-\xfe].|\xff.')
+_TELNET_IAC_RE = re.compile(rb'\xff\xfa.*?\xff\xf0|\xff[\xfb-\xfe].|\xff.', re.DOTALL)
 
 
 def _clean_telnet_input(raw: bytes) -> str:
@@ -22,7 +22,7 @@ def _clean_telnet_input(raw: bytes) -> str:
 class TelnetDecoy(BaseDecoy):
     """Synthetic Telnet IoT and terminal decoy."""
 
-    def __init__(self, quarantine_engine, internal_port: int = 12023, external_port: int = 23):
+    def __init__(self, quarantine_engine, internal_port: int = 12023, external_port: int = 23, morpher=None):
         super().__init__(
             name='Telnet',
             internal_port=internal_port,
@@ -30,6 +30,7 @@ class TelnetDecoy(BaseDecoy):
             quarantine_engine=quarantine_engine,
             timeout_sec=20.0
         )
+        self.morpher = morpher
 
     async def handle_connection(
         self,
@@ -51,13 +52,10 @@ class TelnetDecoy(BaseDecoy):
 
         # 1. Send Telnet IAC negotiations (WILL ECHO, WILL SGA)
         writer.write(b'\xff\xfb\x01\xff\xfb\x03')
-        # 2. Send Fedora login banner
+        # 2. Send login banner (morphed if configured)
+        persona_banner = self.morpher.get_banner('telnet') if self.morpher else "Fedora Linux 41 (Server Edition) - Kernel 6.11.4-200.fc41.x86_64"
         banner = (
-            b"\r\n"
-            b"Fedora Linux 41 (Server Edition)\r\n"
-            b"Kernel 6.11.4-200.fc41.x86_64 on an x86_64\r\n"
-            b"\r\n"
-            b"vitorius-node01 login: "
+            f"\r\n{persona_banner}\r\n\r\nvitorius-node01 login: ".encode('utf-8')
         )
         writer.write(banner)
         await writer.drain()

@@ -66,13 +66,14 @@ class LineageTree:
 class LineageResolver:
     """Traverses procfs to extract authentic parent-child process execution trees."""
 
-    DEV_TOOLS = {'npm', 'node', 'pip', 'python', 'python3', 'cargo', 'rustc', 'gem', 'composer', 'gradle', 'mvn', 'make', 'cmake'}
-    BROWSERS = {'firefox', 'chrome', 'google-chrome', 'brave', 'brave-browser', 'chromium', 'opera', 'vivaldi'}
+    DEV_TOOLS = {'npm', 'node', 'pip', 'pip3', 'python', 'python3', 'cargo', 'rustc', 'gem', 'composer', 'gradle', 'mvn', 'make', 'cmake'}
+    BROWSERS = {'firefox', 'chrome', 'google-chrome', 'brave', 'brave-browser', 'chromium', 'chromium-browser', 'chromium-browse', 'opera', 'vivaldi', 'microsoft-edge', 'librewolf'}
     SHELLS = {'bash', 'zsh', 'sh', 'dash', 'fish', 'tcsh'}
     TERMINAL_EMULATORS = {
         'ptyxis', 'konsole', 'alacritty', 'kitty', 'wezterm-gui', 'foot',
-        'tilix', 'xterm', 'kgx', 'terminator', 'urxvt', 'st',
-        'gnome-terminal-', 'mate-terminal', 'xfce4-terminal',
+        'tilix', 'xterm', 'kgx', 'gnome-console', 'terminator', 'urxvt', 'st',
+        'gnome-terminal-', 'gnome-terminal-server', 'mate-terminal', 'xfce4-terminal',
+        'ghostty', 'qterminal', 'sakura',
     }
 
     def resolve_tree(self, pid: int) -> Optional[LineageTree]:
@@ -104,8 +105,12 @@ class LineageResolver:
         if not nodes:
             return None
 
-        # Determine lineage characteristics
-        names = [n.name.lower() for n in nodes]
+        # Determine lineage characteristics using both comm and exe basename (comm is 15-char truncated)
+        names = set()
+        for n in nodes:
+            names.add(n.name.lower())
+            if n.exe_path:
+                names.add(os.path.basename(n.exe_path).lower())
         is_interactive = any(s in names for s in self.SHELLS) and any(
             'terminal' in n or n in self.TERMINAL_EMULATORS for n in names
         )
@@ -147,7 +152,7 @@ class LineageResolver:
             cmdline = [stat_data.get('comm', '')]
 
         # UID
-        uid = os.getuid()
+        uid = -1
         try:
             uid = os.stat(f"/proc/{pid}").st_uid
         except Exception:

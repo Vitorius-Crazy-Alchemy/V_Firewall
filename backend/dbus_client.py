@@ -41,9 +41,14 @@ class FirewallDbusClient:
             return False
         self._last_init_attempt = now
         try:
+            proxy_flags = (
+                Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES
+                | Gio.DBusProxyFlags.DO_NOT_CONNECT_SIGNALS
+                | Gio.DBusProxyFlags.DO_NOT_AUTO_START
+            )
             self._main_proxy = Gio.DBusProxy.new_for_bus_sync(
                 Gio.BusType.SYSTEM,
-                Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES | Gio.DBusProxyFlags.DO_NOT_CONNECT_SIGNALS,
+                proxy_flags,
                 None,
                 FW_BUS_NAME,
                 FW_OBJ_PATH,
@@ -52,7 +57,7 @@ class FirewallDbusClient:
             )
             self._zone_proxy = Gio.DBusProxy.new_for_bus_sync(
                 Gio.BusType.SYSTEM,
-                Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES | Gio.DBusProxyFlags.DO_NOT_CONNECT_SIGNALS,
+                proxy_flags,
                 None,
                 FW_BUS_NAME,
                 FW_OBJ_PATH,
@@ -84,7 +89,7 @@ class FirewallDbusClient:
         if not self._ensure_proxies():
             return None
         res = self._call(self._main_proxy, 'queryPanicMode')
-        return bool(res[0]) if res is not None else None
+        return bool(res[0]) if res else None
 
     def get_zones(self) -> Optional[list[str]]:
         if not self._ensure_proxies():
@@ -114,9 +119,11 @@ class FirewallDbusClient:
         if not res:
             return None
         raw = res[0]
+        if 'rules_str' not in raw:
+            return None
         ports = [{'port': str(p[0]), 'protocol': str(p[1])} for p in raw.get('ports', [])]
         fwd_ports = [
-            f"port={fp[0]}:proto={fp[1]}:toport={fp[2]}:toaddr={fp[3]}"
+            f"port={fp[0]}:proto={fp[1]}:toport={fp[2]}" + (f":toaddr={fp[3]}" if len(fp) > 3 and fp[3] else "")
             for fp in raw.get('forward_ports', raw.get('forward-ports', []))
         ]
         return {

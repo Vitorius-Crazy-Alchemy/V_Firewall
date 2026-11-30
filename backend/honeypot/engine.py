@@ -64,16 +64,19 @@ class DeceptionEngine:
         self.arbiter = HoneypotArbiter(self.core, self.scanner, self.monitor)
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._loop_ready = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._running = False
         self._enabled = False
+        self._redirection_active = False
+        self._redirection_zone: Optional[str] = None
 
         # Initialize available static & liquid dynamic decoys
         self.decoys: dict[str, any] = {
-            'ssh': SshDecoy(self.quarantine, internal_port=12022, external_port=22),
-            'http': HttpDecoy(self.quarantine, self.honeyfiles, internal_port=12080, external_port=80),
+            'ssh': SshDecoy(self.quarantine, internal_port=12022, external_port=22, morpher=self.morpher),
+            'http': HttpDecoy(self.quarantine, self.honeyfiles, internal_port=12080, external_port=80, morpher=self.morpher),
             'smb': SmbDecoy(self.quarantine, self.honeyfiles, internal_port=12445, external_port=445),
-            'telnet': TelnetDecoy(self.quarantine, internal_port=12023, external_port=23),
+            'telnet': TelnetDecoy(self.quarantine, internal_port=12023, external_port=23, morpher=self.morpher),
             'mysql': MySqlDecoy(self.quarantine, internal_port=12306, external_port=3306),
             'redis': RedisDecoy(self.quarantine, internal_port=12379, external_port=6379),
             'tarpit': TarpitDecoy(self.quarantine, internal_port=12000, external_port=8888),
@@ -83,8 +86,11 @@ class DeceptionEngine:
             'rdp': LiquidProtocolDecoy('Liquid-RDP', 'rdp', internal_port=12389, external_port=3389, quarantine_engine=self.quarantine, morpher=self.morpher),
         }
 
-        saved_decoys = profile_mgr.get_setting('honeypot_decoys', ['ssh', 'http', 'telnet', 'ftp']) if profile_mgr else ['ssh', 'http', 'telnet', 'ftp']
-        self.enabled_decoy_keys: set[str] = set(k for k in saved_decoys if k in self.decoys) or {'ssh', 'http', 'telnet'}
+        saved_decoys = profile_mgr.get_setting('honeypot_decoys', None) if profile_mgr else None
+        if saved_decoys is not None:
+            self.enabled_decoy_keys: set[str] = set(k for k in saved_decoys if k in self.decoys)
+        else:
+            self.enabled_decoy_keys: set[str] = {'ssh', 'http', 'telnet', 'ftp'}
         self.decoys['http'].deflator_enabled = self.deflator_enabled
 
     def start(self, apply_kernel_redirection: bool = False, zone: Optional[str] = None):
@@ -94,21 +100,28 @@ class DeceptionEngine:
 
         self._running = True
         self._enabled = True
+        self._loop_ready.clear()
         self._thread = threading.Thread(target=self._run_event_loop, daemon=True, name="deception-engine")
         self._thread.start()
+        self._loop_ready.wait(timeout=2.0)
 
         # Apply kernel port forwarding rules if requested
         if apply_kernel_redirection and self.core.is_running():
             target_zone = zone or self.core.get_default_zone()
+            self._redirection_active = True
+            self._redirection_zone = target_zone
             decoy_configs = [
                 {'external_port': d.external_port, 'internal_port': d.internal_port, 'proto': 'tcp'}
                 for k, d in self.decoys.items() if k in self.enabled_decoy_keys
             ]
-            threading.Thread(
-                target=lambda: self.arbiter.activate_redirections(decoy_configs, target_zone),
-                daemon=True,
-                name="arbiter-activate"
-            ).start()
+            def _activate():
+                ok, msg = self.arbiter.activate_redirections(decoy_configs, target_zone)
+                if not ok:
+                    self._redirection_active = False
+                    logger.warning(f"Honeypot kernel port redirection skipped/failed: {msg}")
+                    if self.notify:
+                        self.notify(f"Honeypot listeners active locally; kernel port redirection not applied ({msg})", False)
+            threading.Thread(target=_activate, daemon=True, name="arbiter-activate").start()
 
         logger.info("Deception Engine started successfully.")
 
@@ -119,7 +132,12 @@ class DeceptionEngine:
 
         self._running = False
         self._enabled = False
+        was_redirected = self._redirection_active
+        redir_zone = zone or self._redirection_zone
+        self._redirection_active = False
+        self._redirection_zone = None
 
+        self._loop_ready.wait(timeout=1.0)
         if self._loop and self._loop.is_running():
             try:
                 future = asyncio.run_coroutine_threadsafe(self._stop_all_decoys(), self._loop)
@@ -131,8 +149,8 @@ class DeceptionEngine:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.5)
 
-        if teardown_kernel_redirection and self.core.is_running():
-            target_zone = zone or self.core.get_default_zone()
+        if (teardown_kernel_redirection or was_redirected) and self.core.is_running():
+            target_zone = redir_zone or self.core.get_default_zone()
             decoy_configs = [
                 {'external_port': d.external_port, 'internal_port': d.internal_port, 'proto': 'tcp'}
                 for k, d in self.decoys.items()
@@ -149,9 +167,13 @@ class DeceptionEngine:
         """Worker thread entry point."""
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
+        self._loop_ready.set()
         try:
+            if not self._running:
+                return
             self._loop.run_until_complete(self._start_enabled_decoys())
-            self._loop.run_forever()
+            if self._running:
+                self._loop.run_forever()
         except Exception:
             pass
         finally:
@@ -184,12 +206,20 @@ class DeceptionEngine:
         decoy = self.decoys[key]
         if enabled:
             self.enabled_decoy_keys.add(key)
-            if self._running and self._loop and not decoy.is_running:
+            if self._running and self._loop and self._loop.is_running() and not decoy.is_running:
                 asyncio.run_coroutine_threadsafe(decoy.start(), self._loop)
+            if self._running and self._redirection_active and self.core.is_running():
+                cfg = [{'external_port': decoy.external_port, 'internal_port': decoy.internal_port, 'proto': 'tcp'}]
+                z = self._redirection_zone or self.core.get_default_zone()
+                threading.Thread(target=lambda: self.arbiter.activate_redirections(cfg, z), daemon=True).start()
         else:
             self.enabled_decoy_keys.discard(key)
-            if self._running and self._loop and decoy.is_running:
+            if self._running and self._loop and self._loop.is_running() and decoy.is_running:
                 asyncio.run_coroutine_threadsafe(decoy.stop(), self._loop)
+            if self._running and self._redirection_active and self.core.is_running():
+                cfg = [{'external_port': decoy.external_port, 'internal_port': decoy.internal_port, 'proto': 'tcp'}]
+                z = self._redirection_zone or self.core.get_default_zone()
+                threading.Thread(target=lambda: self.arbiter.deactivate_redirections(cfg, z), daemon=True).start()
 
         if self.profile_mgr:
             self.profile_mgr.update_settings({'honeypot_decoys': sorted(self.enabled_decoy_keys)})

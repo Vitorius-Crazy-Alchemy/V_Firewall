@@ -18,17 +18,23 @@ from backend.honeypot.deflator import ScannerDeflator
 class HttpDecoy(BaseDecoy):
     """Synthetic HTTP decoy web server with active fuzzer deflator defense."""
 
-    def __init__(self, quarantine_engine, honeyfile_manager, internal_port: int = 12080, external_port: int = 80):
+    def __init__(self, quarantine_engine, honeyfile_manager, internal_port: int = 12080, external_port: int = 80, morpher=None):
         super().__init__(
             name='HTTP',
             internal_port=internal_port,
             external_port=external_port,
             quarantine_engine=quarantine_engine,
             honeyfile_manager=honeyfile_manager,
-            timeout_sec=30.0  # Allow longer timeout for throttled downloads
+            timeout_sec=60.0  # Allow longer timeout for throttled canary downloads
         )
         self._ip_hit_timestamps = defaultdict(list)
         self.deflator_enabled = True
+        self.morpher = morpher
+
+    def _server_header(self) -> str:
+        if self.morpher:
+            return self.morpher.get_banner('http') or "Apache/2.4.58 (Fedora Linux) OpenSSL/3.2.0"
+        return "Apache/2.4.58 (Fedora Linux) OpenSSL/3.2.0"
 
     async def handle_connection(
         self,
@@ -50,10 +56,10 @@ class HttpDecoy(BaseDecoy):
         method = parts[0].upper()
         path = parts[1]
 
-        # Read headers
+        # Read headers (capped to prevent header flood DoS)
         headers = {}
         content_length = 0
-        while True:
+        for _ in range(64):
             line = await reader.readline()
             if not line or line in (b'\r\n', b'\n'):
                 break
@@ -75,6 +81,7 @@ class HttpDecoy(BaseDecoy):
 
         ua = headers.get('user-agent', 'Unknown')
         norm_path = urllib.parse.unquote(path).split('?')[0]
+        server_banner = self._server_header()
 
         # Track velocity for automated crawler / fuzzer detection (and prune stale IPs)
         now = time.time()
@@ -88,6 +95,46 @@ class HttpDecoy(BaseDecoy):
         self._ip_hit_timestamps[client_ip] = [t for t in self._ip_hit_timestamps[client_ip] if now - t < 3.0]
         self._ip_hit_timestamps[client_ip].append(now)
         recent_hits = len(self._ip_hit_timestamps[client_ip])
+
+        # ── Route 1 (exact canary asset): Canary File Download (Throttled Tarpit Transfer) ──
+        if norm_path.startswith('/backups/') and len(norm_path) > 9 and '..' not in norm_path:
+            filename = norm_path[len('/backups/'):]
+            file_path = self.honeyfiles.get_file_path(filename) if (self.honeyfiles and '/' not in filename) else None
+
+            if file_path and file_path.exists():
+                file_size = file_path.stat().st_size
+                # Record high-severity exfiltration attempt
+                self.quarantine.record_interaction(
+                    ip=client_ip,
+                    source_port=client_port,
+                    target_port=self.external_port,
+                    decoy_name='HTTP',
+                    event_type='canary_download',
+                    details=f"Exfiltrating staged canary file '{filename}'",
+                    payload={'filename': filename, 'size': file_size, 'user_agent': ua}
+                )
+
+                # Send HTTP headers for binary download
+                resp_headers = (
+                    "HTTP/1.1 200 OK\r\n"
+                    f"Server: {server_banner}\r\n"
+                    "Content-Type: application/octet-stream\r\n"
+                    f'Content-Disposition: attachment; filename="{filename}"\r\n'
+                    f"Content-Length: {file_size}\r\n"
+                    "Connection: close\r\n"
+                    "\r\n"
+                )
+                writer.write(resp_headers.encode('utf-8'))
+                await writer.drain()
+
+                # Stream file with artificial delay (~40 KB/s)
+                async for chunk in self.honeyfiles.stream_file_throttled(filename, chunk_size=4096, delay_sec=0.1):
+                    try:
+                        writer.write(chunk)
+                        await writer.drain()
+                    except (ConnectionResetError, BrokenPipeError):
+                        break
+                return
 
         # ── Route 0: Active Scanner Memory Tarpit (Deflator Bomb) ──
         if self.deflator_enabled and ScannerDeflator.is_scanner_fuzzer(headers, norm_path, recent_hits):
@@ -103,7 +150,7 @@ class HttpDecoy(BaseDecoy):
             # Send chunked gzip deflator stream
             header_bytes = (
                 "HTTP/1.1 200 OK\r\n"
-                "Server: Apache/2.4.58 (Fedora Linux) OpenSSL/3.2.0\r\n"
+                f"Server: {server_banner}\r\n"
                 "Content-Type: text/html; charset=UTF-8\r\n"
                 "Content-Encoding: gzip\r\n"
                 "Transfer-Encoding: chunked\r\n"
@@ -126,46 +173,6 @@ class HttpDecoy(BaseDecoy):
             except Exception:
                 pass
             return
-
-        # ── Route 1: Canary File Download (Throttled Tarpit Transfer) ──
-        if norm_path.startswith('/backups/') and len(norm_path) > 9:
-            filename = os.path.basename(norm_path)
-            file_path = self.honeyfiles.get_file_path(filename) if self.honeyfiles else None
-
-            if file_path and file_path.exists():
-                file_size = file_path.stat().st_size
-                # Record high-severity exfiltration attempt
-                self.quarantine.record_interaction(
-                    ip=client_ip,
-                    source_port=client_port,
-                    target_port=self.external_port,
-                    decoy_name='HTTP',
-                    event_type='canary_download',
-                    details=f"Exfiltrating staged canary file '{filename}'",
-                    payload={'filename': filename, 'size': file_size, 'user_agent': ua}
-                )
-
-                # Send HTTP headers for binary download
-                resp_headers = (
-                    "HTTP/1.1 200 OK\r\n"
-                    "Server: Apache/2.4.58 (Fedora Linux) OpenSSL/3.2.0\r\n"
-                    "Content-Type: application/octet-stream\r\n"
-                    f'Content-Disposition: attachment; filename="{filename}"\r\n'
-                    f"Content-Length: {file_size}\r\n"
-                    "Connection: close\r\n"
-                    "\r\n"
-                )
-                writer.write(resp_headers.encode('utf-8'))
-                await writer.drain()
-
-                # Stream file with artificial delay (~40 KB/s)
-                async for chunk in self.honeyfiles.stream_file_throttled(filename, chunk_size=4096, delay_sec=0.1):
-                    try:
-                        writer.write(chunk)
-                        await writer.drain()
-                    except (ConnectionResetError, BrokenPipeError):
-                        break
-                return
 
         # ── Route 2: Directory Listing for Canary Backups ──
         if norm_path in ('/backups', '/backups/'):
@@ -203,11 +210,11 @@ class HttpDecoy(BaseDecoy):
 {files_html}
 <tr><td colspan="3"><hr></td></tr>
 </table>
-<address>Apache/2.4.58 (Fedora Linux) Server at {client_ip} Port {self.external_port}</address>
+<address>{html_lib.escape(server_banner)} Server at {html_lib.escape(client_ip)} Port {self.external_port}</address>
 </body></html>"""
             resp = (
                 "HTTP/1.1 200 OK\r\n"
-                "Server: Apache/2.4.58 (Fedora Linux) OpenSSL/3.2.0\r\n"
+                f"Server: {server_banner}\r\n"
                 "Content-Type: text/html; charset=UTF-8\r\n"
                 f"Content-Length: {len(html.encode('utf-8'))}\r\n"
                 "Connection: close\r\n\r\n" + html
@@ -238,7 +245,7 @@ class HttpDecoy(BaseDecoy):
                 )
                 resp = (
                     "HTTP/1.1 200 OK\r\n"
-                    "Server: Apache/2.4.58 (Fedora Linux)\r\n"
+                    f"Server: {server_banner}\r\n"
                     "Content-Type: text/plain; charset=UTF-8\r\n"
                     f"Content-Length: {len(trap_content.encode('utf-8'))}\r\n"
                     "Connection: close\r\n\r\n" + trap_content
@@ -267,7 +274,7 @@ class HttpDecoy(BaseDecoy):
             html = "<html><body><h3>401 Unauthorized: Invalid operator credentials</h3></body></html>"
             resp = (
                 "HTTP/1.1 401 Unauthorized\r\n"
-                "Server: Apache/2.4.58 (Fedora Linux)\r\n"
+                f"Server: {server_banner}\r\n"
                 "Content-Type: text/html\r\n"
                 f"Content-Length: {len(html.encode('utf-8'))}\r\n"
                 "Connection: close\r\n\r\n" + html
@@ -305,7 +312,7 @@ class HttpDecoy(BaseDecoy):
 </html>"""
         resp = (
             "HTTP/1.1 200 OK\r\n"
-            "Server: Apache/2.4.58 (Fedora Linux) OpenSSL/3.2.0\r\n"
+            f"Server: {server_banner}\r\n"
             "Content-Type: text/html; charset=UTF-8\r\n"
             f"Content-Length: {len(landing_html.encode('utf-8'))}\r\n"
             "Connection: close\r\n\r\n" + landing_html

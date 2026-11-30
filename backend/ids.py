@@ -4,6 +4,7 @@ Parses netfilter/firewalld denied packet logs (journalctl -k) to detect port sca
 and repeated hostile probes when Corporate / Maximum Security IDS mode is enabled.
 """
 
+import ipaddress
 import logging
 import re
 import subprocess
@@ -55,8 +56,16 @@ class IdsLogMonitor:
         if not src_m:
             return None
         src_ip = src_m.group(1)
-        if src_ip in ('127.0.0.1', '::1'):
-            return None
+        try:
+            addr = ipaddress.ip_address(src_ip)
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+                addr = addr.ipv4_mapped
+            if addr.is_loopback or addr.is_unspecified:
+                return None
+            src_ip = str(addr)
+        except ValueError:
+            if src_ip in ('127.0.0.1', '::1', '0.0.0.0', '::'):
+                return None
 
         dpt_m = _DPT_RE.search(line)
         proto_m = _PROTO_RE.search(line)
@@ -86,8 +95,8 @@ class IdsLogMonitor:
             if not is_scan:
                 return None
 
-            last_alert = self._last_alert_by_ip.get(src_ip, 0.0)
-            if (ts - last_alert) < self.alert_cooldown_sec:
+            last_alert = self._last_alert_by_ip.get(src_ip)
+            if last_alert is not None and (ts - last_alert) < self.alert_cooldown_sec:
                 return None
             self._last_alert_by_ip[src_ip] = ts
 
@@ -146,6 +155,7 @@ class IdsLogMonitor:
         return self._running
 
     def _stream_loop(self):
+        proc = None
         try:
             proc = subprocess.Popen(
                 ['journalctl', '-k', '-f', '-n', '0', '-o', 'cat'],
@@ -165,5 +175,7 @@ class IdsLogMonitor:
             logger.debug(f"IDS journalctl stream unavailable: {e}")
         finally:
             with self._lock:
-                self._running = False
-                self._proc = None
+                if proc is None or self._proc is proc:
+                    self._proc = None
+                if self._thread is threading.current_thread():
+                    self._running = False

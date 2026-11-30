@@ -70,7 +70,8 @@ class MySqlDecoy(BaseDecoy):
         if len(resp_hdr) < 4:
             return
 
-        client_pkt = await reader.read(1024)
+        pkt_len = int.from_bytes(resp_hdr[:3], 'little')
+        client_pkt = await reader.read(min(max(pkt_len, 1), 4096))
         if client_pkt and len(client_pkt) > 32:
             # Username starts after client caps (4) + max pkt (4) + charset (1) + reserved (23) = 32
             user_slice = client_pkt[32:]
@@ -124,27 +125,51 @@ class RedisDecoy(BaseDecoy):
             payload={}
         )
 
-        # Read line or RESP commands
-        for _ in range(5):
+        # Read inline or RESP array commands
+        for _ in range(8):
             line = await reader.readline()
             if not line:
                 break
             cmd_str = line.decode('utf-8', errors='ignore').strip()
+            if not cmd_str:
+                continue
 
-            if 'PING' in cmd_str.upper():
+            if cmd_str.startswith('*') and cmd_str[1:].isdigit():
+                argc = min(int(cmd_str[1:]), 16)
+                parts = []
+                for _ in range(argc):
+                    len_line = await reader.readline()
+                    if not len_line:
+                        break
+                    len_s = len_line.decode('utf-8', errors='ignore').strip()
+                    if len_s.startswith('$') and len_s[1:].lstrip('-').isdigit():
+                        blen = int(len_s[1:])
+                        if blen >= 0 and blen <= 4096:
+                            arg_bytes = await reader.readexactly(blen + 2)
+                            parts.append(arg_bytes[:-2].decode('utf-8', errors='ignore'))
+                        else:
+                            parts.append('')
+                cmd_upper = parts[0].upper() if parts else ''
+            else:
+                parts = cmd_str.split()
+                cmd_upper = parts[0].upper() if parts else ''
+
+            if cmd_upper == 'PING':
                 writer.write(b"+PONG\r\n")
                 await writer.drain()
-            elif 'AUTH' in cmd_str.upper():
-                # Extract attempted password
-                parts = cmd_str.split()
-                pwd = parts[1] if len(parts) > 1 else ""
+            elif cmd_upper == 'QUIT':
+                writer.write(b"+OK\r\n")
+                await writer.drain()
+                break
+            elif cmd_upper == 'AUTH':
+                pwd = parts[-1] if len(parts) > 1 else ""
                 self.quarantine.record_interaction(
                     ip=client_ip,
                     source_port=client_port,
                     target_port=self.external_port,
                     decoy_name='Redis',
                     event_type='credential_attempt',
-                    details=f"Redis AUTH attempt",
+                    details="Redis AUTH attempt",
                     payload={'credentials': {'service': 'redis', 'password': pwd}}
                 )
                 writer.write(b"-ERR invalid password\r\n")

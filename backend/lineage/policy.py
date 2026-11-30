@@ -75,26 +75,35 @@ class LineagePolicyEngine:
         Returns (is_trusted, anomaly_type, description).
         """
         # 1. Check if signature is already whitelisted by operator
-        if tree.signature_hash in self.trusted_signatures:
+        with self._lock:
+            is_whitelisted = tree.signature_hash in self.trusted_signatures
+        if is_whitelisted:
             return True, "TRUSTED", "Lineage cryptographically trusted"
 
         leaf = tree.leaf
-        ancestor_names = [n.name.lower() for n in tree.nodes[1:]]
+        ancestor_names = []
+        for n in tree.nodes[1:]:
+            ancestor_names.append(n.name.lower())
+            if n.exe_path:
+                ancestor_names.append(os.path.basename(n.exe_path).lower())
+        leaf_names = {leaf.name.lower()}
+        if leaf.exe_path:
+            leaf_names.add(os.path.basename(leaf.exe_path).lower())
 
         # 2. Anomaly Check: Package Manager / Build Script Supply Chain Attack
         # (e.g. npm or pip spawning curl to download payload)
         pm_match = next((pm for pm in ancestor_names if pm in self.PACKAGE_MANAGERS), None)
-        if pm_match and leaf.name.lower() in self.NETWORK_TOOLS:
+        if pm_match and (leaf_names & self.NETWORK_TOOLS):
             return False, "DEV_SUPPLY_CHAIN_ANOMALY", f"Package manager '{pm_match}' spawned network utility '{leaf.name}'"
 
         # 3. Anomaly Check: Browser Escape
         # (e.g. firefox or chrome spawning /bin/sh or curl)
         browser_match = next((b for b in ancestor_names if b in self.BROWSERS), None)
-        if browser_match and leaf.name.lower() in (self.NETWORK_TOOLS | {'sh', 'bash'}):
+        if browser_match and (leaf_names & (self.NETWORK_TOOLS | {'sh', 'bash'})):
             return False, "BROWSER_ESCAPE_SPAWN", f"Web browser '{browser_match}' spawned shell/network binary '{leaf.name}'"
 
         # 4. Anomaly Check: Hidden or World-Writable Directory Execution
-        if any(leaf.exe_path.startswith(sp) for sp in self.SUSPICIOUS_PATHS) or '/.cache/' in leaf.exe_path:
+        if any(leaf.exe_path == sp or leaf.exe_path.startswith(sp + '/') for sp in self.SUSPICIOUS_PATHS) or '/.cache/' in leaf.exe_path:
             return False, "HIDDEN_EXEC_ANOMALY", f"Executable launched from suspicious directory '{leaf.exe_path}'"
 
         # 5. Anomaly Check: Interactive Terminal Shell
